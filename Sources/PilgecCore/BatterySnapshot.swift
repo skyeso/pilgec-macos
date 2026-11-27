@@ -1,0 +1,323 @@
+import Foundation
+
+public enum PowerFlowState: Equatable, Sendable {
+    case charging
+    case pluggedInFull
+    case pluggedInNotCharging
+    case discharging
+
+    public var statusTitle: String {
+        switch self {
+        case .charging:             return "Şarj Oluyor"
+        case .pluggedInFull:        return "Prize Takılı · Pil Dolu"
+        case .pluggedInNotCharging: return "Prize Takılı · Şarj Beklemede"
+        case .discharging:          return "Pilde Çalışıyor"
+        }
+    }
+}
+
+public struct BatterySnapshot: Equatable, Sendable {
+    public var timestamp: TimeInterval
+    public var isInstalled: Bool
+    public var percentage: Int                  // macOS UI yüzdesi (0..100)
+    public var externalConnected: Bool
+    public var isCharging: Bool
+    public var isFullyCharged: Bool
+
+    // Güç değerleri (Watt)
+    public var adapterInputWatts: Double        // Adaptörden Mac'e giren toplam güç (örn. 67.7 W)
+    public var batteryFlowWatts: Double         // + ise pile giren şarj gücü, - ise pilden çekilen güç
+    public var systemLoadWatts: Double          // Mac'in o an tükettiği saf sistem gücü (örn. 5.1 W)
+
+    // Elektriksel detaylar
+    public var batteryVoltageV: Double          // Örn: 11.90 V
+    public var batteryAmperageA: Double         // İşaretli amper (örn: +5.08 A veya -0.64 A)
+    public var adapterVoltageV: Double          // Örn: 20.01 V (USB-C PD)
+    public var adapterCurrentA: Double          // Örn: 3.38 A
+
+    // Kapasite ve sağlık
+    public var currentCapacityMAH: Int          // AppleRawCurrentCapacity (mAh)
+    public var maxCapacityMAH: Int              // AppleRawMaxCapacity (mAh)
+    public var designCapacityMAH: Int           // DesignCapacity (mAh)
+    public var nominalCapacityMAH: Int          // NominalChargeCapacity (mAh)
+    public var cycleCount: Int
+    public var designCycleCount: Int
+
+    // Sıcaklık (°C)
+    public var temperatureC: Double?
+    public var minTemperatureC: Double?
+    public var avgTemperatureC: Double?
+    public var maxTemperatureC: Double?
+
+    // Süre tahmini (dakika, nil = hesaplanıyor veya geçersiz)
+    public var minutesRemaining: Int?
+
+    // Adaptör kimliği
+    public var adapterName: String?
+    public var adapterManufacturer: String?
+    public var adapterRatedWatts: Int?
+    public var adapterNegotiatedVolts: Double?
+    public var adapterNegotiatedAmps: Double?
+
+    public init(
+        timestamp: TimeInterval = Date().timeIntervalSince1970,
+        isInstalled: Bool = true,
+        percentage: Int = 0,
+        externalConnected: Bool = false,
+        isCharging: Bool = false,
+        isFullyCharged: Bool = false,
+        adapterInputWatts: Double = 0,
+        batteryFlowWatts: Double = 0,
+        systemLoadWatts: Double = 0,
+        batteryVoltageV: Double = 0,
+        batteryAmperageA: Double = 0,
+        adapterVoltageV: Double = 0,
+        adapterCurrentA: Double = 0,
+        currentCapacityMAH: Int = 0,
+        maxCapacityMAH: Int = 0,
+        designCapacityMAH: Int = 0,
+        nominalCapacityMAH: Int = 0,
+        cycleCount: Int = 0,
+        designCycleCount: Int = 1000,
+        temperatureC: Double? = nil,
+        minTemperatureC: Double? = nil,
+        avgTemperatureC: Double? = nil,
+        maxTemperatureC: Double? = nil,
+        minutesRemaining: Int? = nil,
+        adapterName: String? = nil,
+        adapterManufacturer: String? = nil,
+        adapterRatedWatts: Int? = nil,
+        adapterNegotiatedVolts: Double? = nil,
+        adapterNegotiatedAmps: Double? = nil
+    ) {
+        self.timestamp = timestamp
+        self.isInstalled = isInstalled
+        self.percentage = percentage
+        self.externalConnected = externalConnected
+        self.isCharging = isCharging
+        self.isFullyCharged = isFullyCharged
+        self.adapterInputWatts = adapterInputWatts
+        self.batteryFlowWatts = batteryFlowWatts
+        self.systemLoadWatts = systemLoadWatts
+        self.batteryVoltageV = batteryVoltageV
+        self.batteryAmperageA = batteryAmperageA
+        self.adapterVoltageV = adapterVoltageV
+        self.adapterCurrentA = adapterCurrentA
+        self.currentCapacityMAH = currentCapacityMAH
+        self.maxCapacityMAH = maxCapacityMAH
+        self.designCapacityMAH = designCapacityMAH
+        self.nominalCapacityMAH = nominalCapacityMAH
+        self.cycleCount = cycleCount
+        self.designCycleCount = designCycleCount
+        self.temperatureC = temperatureC
+        self.minTemperatureC = minTemperatureC
+        self.avgTemperatureC = avgTemperatureC
+        self.maxTemperatureC = maxTemperatureC
+        self.minutesRemaining = minutesRemaining
+        self.adapterName = adapterName
+        self.adapterManufacturer = adapterManufacturer
+        self.adapterRatedWatts = adapterRatedWatts
+        self.adapterNegotiatedVolts = adapterNegotiatedVolts
+        self.adapterNegotiatedAmps = adapterNegotiatedAmps
+    }
+
+    public var flowState: PowerFlowState {
+        if externalConnected {
+            if isCharging || batteryFlowWatts > 0.35 {
+                return .charging
+            }
+            if isFullyCharged || percentage >= 99 {
+                return .pluggedInFull
+            }
+            return .pluggedInNotCharging
+        }
+        return .discharging
+    }
+
+    /// Akıllı ana Watt değeri: Adaptördeyken prizden çekilen toplam anlık güç, pildeyken pilden çekilen anlık güç.
+    public var primaryActiveWatts: Double {
+        if externalConnected {
+            if adapterInputWatts > 0.05 {
+                return adapterInputWatts
+            }
+            return max(0, systemLoadWatts + max(0, batteryFlowWatts))
+        } else {
+            let discharge = abs(batteryFlowWatts)
+            return discharge > 0.05 ? discharge : max(0, systemLoadWatts)
+        }
+    }
+
+    /// Pil sağlığı yüzdesi (AppleRawMaxCapacity / DesignCapacity)
+    public var healthPercent: Double {
+        guard designCapacityMAH > 0, maxCapacityMAH > 0 else { return 100.0 }
+        let ratio = (Double(maxCapacityMAH) / Double(designCapacityMAH)) * 100.0
+        return min(105.0, max(0.0, ratio))
+    }
+
+    /// Tahmini maksimum enerji kapasitesi (Wh)
+    public var estimatedMaxEnergyWh: Double {
+        return (Double(maxCapacityMAH) * 11.4) / 1000.0
+    }
+
+    /// Tahmini mevcut enerji (Wh)
+    public var estimatedCurrentEnergyWh: Double {
+        return (Double(currentCapacityMAH) * 11.4) / 1000.0
+    }
+
+    public var menuBarSymbolName: String {
+        switch flowState {
+        case .charging:
+            return "bolt.fill"
+        case .pluggedInFull, .pluggedInNotCharging:
+            return "powerplug.fill"
+        case .discharging:
+            if percentage >= 88 { return "battery.100percent" }
+            if percentage >= 63 { return "battery.75percent" }
+            if percentage >= 38 { return "battery.50percent" }
+            if percentage >= 15 { return "battery.25percent" }
+            return "battery.0percent"
+        }
+    }
+}
+
+public enum BatteryFormatter {
+    public static func watts(_ value: Double, showDecimal: Bool = true, signed: Bool = false) -> String {
+        let absVal = abs(value)
+        let prefix: String
+        if signed {
+            if value > 0.05 { prefix = "+" }
+            else if value < -0.05 { prefix = "-" }
+            else { prefix = "" }
+        } else {
+            prefix = value < -0.05 ? "-" : ""
+        }
+
+        if !showDecimal || absVal >= 100.0 {
+            return String(format: "%@%.0fW", prefix, absVal)
+        }
+        return String(format: "%@%.1fW", prefix, absVal)
+    }
+
+    public static func wattsSpaced(_ value: Double, signed: Bool = false) -> String {
+        let absVal = abs(value)
+        let prefix: String
+        if signed {
+            if value > 0.05 { prefix = "+" }
+            else if value < -0.05 { prefix = "-" }
+            else { prefix = "" }
+        } else {
+            prefix = value < -0.05 ? "-" : ""
+        }
+        return String(format: "%@%.1f W", prefix, absVal)
+    }
+
+    public static func shortDuration(minutes: Int?) -> String? {
+        guard let m = minutes, m > 0, m < 6000 else { return nil }
+        let h = m / 60
+        let rem = m % 60
+        if h > 0 {
+            return "\(h)s \(rem)d"
+        }
+        return "\(rem)d"
+    }
+
+    public static func longDuration(minutes: Int?, flowState: PowerFlowState) -> String {
+        guard let m = minutes, m > 0, m < 6000 else {
+            switch flowState {
+            case .charging: return "Süre hesaplanıyor…"
+            case .pluggedInFull: return "Tam dolu"
+            case .pluggedInNotCharging: return "Harici güçte"
+            case .discharging: return "Süre hesaplanıyor…"
+            }
+        }
+        let h = m / 60
+        let rem = m % 60
+        let timeText = h > 0 ? "\(h) sa \(rem) dk" : "\(rem) dk"
+        return flowState == .charging ? "Dolmasına \(timeText)" : "Kalan ~\(timeText)"
+    }
+
+    public static func menuBarText(for snap: BatterySnapshot, mode: MenuBarDisplayMode, showDecimal: Bool) -> String {
+        switch mode {
+        case .iconOnly:
+            return ""
+        case .wattOnly:
+            return watts(snap.primaryActiveWatts, showDecimal: showDecimal, signed: false)
+        case .wattAndPercent:
+            let w = watts(snap.primaryActiveWatts, showDecimal: showDecimal, signed: false)
+            return "\(w) · %\(snap.percentage)"
+        case .percentAndWatt:
+            let w = watts(snap.primaryActiveWatts, showDecimal: showDecimal, signed: false)
+            return "%\(snap.percentage) · \(w)"
+        case .signedBatteryWatt:
+            return watts(snap.batteryFlowWatts, showDecimal: showDecimal, signed: true)
+        case .wattAndTime:
+            let w = watts(snap.primaryActiveWatts, showDecimal: showDecimal, signed: false)
+            if let t = shortDuration(minutes: snap.minutesRemaining) {
+                return "\(w) · \(t)"
+            }
+            return "\(w) · %\(snap.percentage)"
+        case .percentAndTime:
+            if let t = shortDuration(minutes: snap.minutesRemaining) {
+                return "%\(snap.percentage) · \(t)"
+            }
+            return "%\(snap.percentage)"
+        case .percentOnly:
+            return "%\(snap.percentage)"
+        }
+    }
+
+    public static func clipboardSummary(for snap: BatterySnapshot) -> String {
+        var lines: [String] = []
+        lines.append("Pilgeç — Anlık MacBook Güç Raporu")
+        lines.append("Durum: %\(snap.percentage) (\(snap.flowState.statusTitle)) — \(longDuration(minutes: snap.minutesRemaining, flowState: snap.flowState))")
+        if snap.externalConnected {
+            lines.append(String(format: "Adaptör Girişi: %.2f W (%.2f V · %.2f A)", snap.adapterInputWatts, snap.adapterVoltageV, snap.adapterCurrentA))
+        }
+        lines.append(String(format: "Pil Akışı: %@ (%.2f V · %+.2f A)", wattsSpaced(snap.batteryFlowWatts, signed: true), snap.batteryVoltageV, snap.batteryAmperageA))
+        lines.append(String(format: "Sistem Tüketimi: %.2f W", snap.systemLoadWatts))
+        lines.append(String(format: "Pil Sağlığı: %%%.1f (%d / %d mAh · Döngü: %d)", snap.healthPercent, snap.maxCapacityMAH, snap.designCapacityMAH, snap.cycleCount))
+        if let temp = snap.temperatureC {
+            lines.append(String(format: "Pil Sıcaklığı: %.1f °C", temp))
+        }
+        if let adapter = snap.adapterName {
+            let rated = snap.adapterRatedWatts.map { " (\($0)W)" } ?? ""
+            lines.append("Adaptör: \(adapter)\(rated)")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Sabit kapasiteli (240 bayt), sıfır dinamik tahsisli (zero-reallocation) halka tampon.
+public struct PowerHistoryRingBuffer: Sendable {
+    public let capacity: Int
+    private var storage: [Float]
+    private var head: Int = 0
+    public private(set) var count: Int = 0
+
+    public init(capacity: Int = 60) {
+        let cap = max(8, capacity)
+        self.capacity = cap
+        self.storage = Array(repeating: 0, count: cap)
+    }
+
+    public mutating func append(_ watts: Double) {
+        storage[head] = Float(watts)
+        head = (head + 1) % capacity
+        if count < capacity {
+            count += 1
+        }
+    }
+
+    public var chronologicalValues: [Float] {
+        guard count > 0 else { return [] }
+        if count < capacity {
+            return Array(storage[0..<count])
+        }
+        var result = [Float]()
+        result.reserveCapacity(capacity)
+        for i in 0..<capacity {
+            result.append(storage[(head + i) % capacity])
+        }
+        return result
+    }
+}

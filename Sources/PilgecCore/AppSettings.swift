@@ -1,0 +1,170 @@
+import Foundation
+import ServiceManagement
+
+public enum MenuBarDisplayMode: Int, CaseIterable, Sendable {
+    case wattAndPercent = 0         // 67.8W · %46
+    case wattOnly = 1               // 67.8W
+    case percentAndWatt = 2         // %46 · 67.8W
+    case signedBatteryWatt = 3      // +60.4W / -7.4W
+    case wattAndTime = 4            // 67.8W · 1s 36d
+    case percentAndTime = 5         // %46 · 1s 36d
+    case percentOnly = 6            // %46
+    case iconOnly = 7               // Sadece ikon (yazı yok)
+
+    public var label: String {
+        switch self {
+        case .wattAndPercent:    return "Watt + Pil Yüzdesi"
+        case .wattOnly:          return "Sadece Anlık Watt"
+        case .percentAndWatt:    return "Pil Yüzdesi + Watt"
+        case .signedBatteryWatt: return "Pile Giren / Çıkan Watt (+/-)"
+        case .wattAndTime:       return "Watt + Kalan Süre"
+        case .percentAndTime:    return "Pil Yüzdesi + Kalan Süre"
+        case .percentOnly:       return "Sadece Pil Yüzdesi"
+        case .iconOnly:          return "Yazı Yok (Sadece İkon)"
+        }
+    }
+}
+
+public enum RefreshIntervalPreset: Int, CaseIterable, Sendable {
+    case fast1s = 1
+    case balanced2s = 2
+    case eco3s = 3
+    case ultraEco5s = 5
+    case minimal10s = 10
+
+    public var title: String {
+        switch self {
+        case .fast1s:     return "1 saniye (Anlık)"
+        case .balanced2s: return "2 saniye (Dengeli)"
+        case .eco3s:      return "3 saniye (Tüy Modu - Önerilen)"
+        case .ultraEco5s: return "5 saniye (Tasarruf)"
+        case .minimal10s: return "10 saniye (En Az Uyanma)"
+        }
+    }
+}
+
+public final class AppSettings {
+    public static let shared = AppSettings()
+
+    private enum Keys {
+        static let displayMode = "pilgec.displayMode.v2"
+        static let showMenuBarIcon = "pilgec.showMenuBarIcon"
+        static let refreshInterval = "pilgec.refreshInterval"
+        static let notifyAt80 = "pilgec.notifyAt80"
+        static let notifyFull = "pilgec.notifyFull"
+        static let notifyLow20 = "pilgec.notifyLow20"
+        static let showDecimalWatts = "pilgec.showDecimal"
+    }
+
+    private let defaults: UserDefaults
+    public var onChange: (() -> Void)?
+
+    public private(set) var displayMode: MenuBarDisplayMode
+    public private(set) var showMenuBarIcon: Bool
+    public private(set) var refreshInterval: RefreshIntervalPreset
+    public private(set) var notifyAt80Percent: Bool
+    public private(set) var notifyWhenFull: Bool
+    public private(set) var notifyLow20Percent: Bool
+    public private(set) var showDecimalWatts: Bool
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+
+        let rawMode = defaults.object(forKey: Keys.displayMode) as? Int ?? MenuBarDisplayMode.wattAndPercent.rawValue
+        self.displayMode = MenuBarDisplayMode(rawValue: rawMode) ?? .wattAndPercent
+
+        if defaults.object(forKey: Keys.showMenuBarIcon) == nil {
+            self.showMenuBarIcon = true
+        } else {
+            self.showMenuBarIcon = defaults.bool(forKey: Keys.showMenuBarIcon)
+        }
+
+        let rawRefresh = defaults.object(forKey: Keys.refreshInterval) as? Int ?? RefreshIntervalPreset.eco3s.rawValue
+        self.refreshInterval = RefreshIntervalPreset(rawValue: rawRefresh) ?? .eco3s
+
+        self.notifyAt80Percent = defaults.bool(forKey: Keys.notifyAt80)
+        self.notifyWhenFull = defaults.bool(forKey: Keys.notifyFull)
+        self.notifyLow20Percent = defaults.bool(forKey: Keys.notifyLow20)
+
+        if defaults.object(forKey: Keys.showDecimalWatts) == nil {
+            self.showDecimalWatts = true
+        } else {
+            self.showDecimalWatts = defaults.bool(forKey: Keys.showDecimalWatts)
+        }
+
+        // Güvenlik: hem ikon kapalı hem "Sadece İkon" seçili kalmasın
+        if !self.showMenuBarIcon && self.displayMode == .iconOnly {
+            self.displayMode = .wattOnly
+        }
+    }
+
+    public func setDisplayMode(_ mode: MenuBarDisplayMode) {
+        displayMode = mode
+        defaults.set(mode.rawValue, forKey: Keys.displayMode)
+        if mode == .iconOnly && !showMenuBarIcon {
+            showMenuBarIcon = true
+            defaults.set(true, forKey: Keys.showMenuBarIcon)
+        }
+        onChange?()
+    }
+
+    public func setShowMenuBarIcon(_ show: Bool) {
+        showMenuBarIcon = show
+        defaults.set(show, forKey: Keys.showMenuBarIcon)
+        if !show && displayMode == .iconOnly {
+            displayMode = .wattOnly
+            defaults.set(displayMode.rawValue, forKey: Keys.displayMode)
+        }
+        onChange?()
+    }
+
+    public func setRefreshInterval(_ preset: RefreshIntervalPreset) {
+        guard refreshInterval != preset else { return }
+        refreshInterval = preset
+        defaults.set(preset.rawValue, forKey: Keys.refreshInterval)
+        onChange?()
+    }
+
+    public func setNotifyAt80Percent(_ enabled: Bool) {
+        notifyAt80Percent = enabled
+        defaults.set(enabled, forKey: Keys.notifyAt80)
+        onChange?()
+    }
+
+    public func setNotifyWhenFull(_ enabled: Bool) {
+        notifyWhenFull = enabled
+        defaults.set(enabled, forKey: Keys.notifyFull)
+        onChange?()
+    }
+
+    public func setNotifyLow20Percent(_ enabled: Bool) {
+        notifyLow20Percent = enabled
+        defaults.set(enabled, forKey: Keys.notifyLow20)
+        onChange?()
+    }
+
+    public func setShowDecimalWatts(_ enabled: Bool) {
+        showDecimalWatts = enabled
+        defaults.set(enabled, forKey: Keys.showDecimalWatts)
+        onChange?()
+    }
+
+    public var isLaunchAtLoginEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    @discardableResult
+    public func setLaunchAtLogin(_ enabled: Bool) -> Bool {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            onChange?()
+            return true
+        } catch {
+            return false
+        }
+    }
+}
