@@ -23,7 +23,7 @@
 ## Kurulum
 
 ### Yöntem 1: Hazır DMG Paketi ile Kurulum
-1. Bu deponun **Releases** sayfasından en güncel `Pilgec-v0.1-alpha-macOS.dmg` (veya `.zip`) dosyasını indirin.
+1. Bu deponun **Releases** sayfasından en güncel `pilgec-v1.0.1.dmg` (veya `.zip`) dosyasını indirin.
 2. `.dmg` dosyasını açıp **Pilgeç** simgesini **Applications (Uygulamalar)** klasörüne sürükleyin.
 3. İlk açılışta Gatekeeper uyarısı çıkarsa Terminal'de bir kez şu komutu çalıştırın:
 

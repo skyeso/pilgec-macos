@@ -85,6 +85,9 @@ public final class StatusPanelController {
         )
         newPanel.isReleasedWhenClosed = false
         newPanel.isOpaque = false
+        // Sabit açık renkli metin paleti kullanıldığı için panel her zaman koyu görünmeli;
+        // aksi halde açık görünümde açık bir materyal üzerinde beyaz yazı okunmaz olurdu.
+        newPanel.appearance = NSAppearance(named: .darkAqua)
         newPanel.backgroundColor = .clear
         newPanel.hasShadow = true
         newPanel.level = .popUpMenu
@@ -103,7 +106,7 @@ public final class StatusPanelController {
             solid.wantsLayer = true
             solid.layer?.cornerRadius = 14
             solid.layer?.masksToBounds = true
-            solid.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            solid.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1.0).cgColor
             container = solid
         } else {
             let effect = NSVisualEffectView(frame: rect)
@@ -257,6 +260,17 @@ public final class StatusPanelController {
 // MARK: - Saf CoreGraphics Çizim Tuvali (AutoLayout yok, alt görünüm ağacı yok)
 
 private final class DashboardCanvasView: NSView {
+    /// Panel, `.popover` + `.behindWindow` materyali ile arkasındaki masaüstünü örneklediği için
+    /// arka plan sistem görünümünden bağımsız olarak koyu olabilir. Dinamik (labelColor vb.) renkler
+    /// açık görünümde siyaha yakın çözüldüğünden okunmuyordu; bu yüzden sabit, yüksek kontrastlı
+    /// açık tonlar kullanıyoruz.
+    private enum Palette {
+        static let primary = NSColor(calibratedWhite: 0.97, alpha: 1.0)
+        static let secondary = NSColor(calibratedWhite: 0.84, alpha: 1.0)
+        static let tertiary = NSColor(calibratedWhite: 0.70, alpha: 1.0)
+        static let cardFill = NSColor(calibratedWhite: 0.0, alpha: 0.22)
+    }
+
     var snapshot = BatterySnapshot()
     var historyValues: [Float] = []
 
@@ -356,7 +370,7 @@ private final class DashboardCanvasView: NSView {
         let pctFont = NSFont.monospacedDigitSystemFont(ofSize: 30, weight: .bold)
         pctString.draw(
             at: NSPoint(x: pad, y: 12),
-            withAttributes: [.font: pctFont, .foregroundColor: NSColor.labelColor]
+            withAttributes: [.font: pctFont, .foregroundColor: Palette.primary]
         )
 
         // Sağ üstte ana anlık Watt rozeti
@@ -375,7 +389,7 @@ private final class DashboardCanvasView: NSView {
         let subSize = heroSubLabel.size(withAttributes: [.font: subFont])
         heroSubLabel.draw(
             at: NSPoint(x: w - pad - subSize.width, y: 39),
-            withAttributes: [.font: subFont, .foregroundColor: NSColor.secondaryLabelColor]
+            withAttributes: [.font: subFont, .foregroundColor: Palette.secondary]
         )
 
         // Durum ve süre satırı
@@ -385,14 +399,14 @@ private final class DashboardCanvasView: NSView {
             at: NSPoint(x: pad, y: 50),
             withAttributes: [
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
-                .foregroundColor: NSColor.secondaryLabelColor
+                .foregroundColor: Palette.secondary
             ]
         )
 
         // İnce pil doluluk çubuğu (y: 73)
         let barRect = NSRect(x: pad, y: 73, width: w - pad * 2, height: 7)
         let barTrack = NSBezierPath(roundedRect: barRect, xRadius: 3.5, yRadius: 3.5)
-        NSColor.quaternaryLabelColor.setFill()
+        NSColor(calibratedWhite: 1.0, alpha: 0.16).setFill()
         barTrack.fill()
 
         let fillRatio = CGFloat(max(2, min(100, snapshot.percentage))) / 100.0
@@ -419,7 +433,7 @@ private final class DashboardCanvasView: NSView {
         let battDetail = String(format: "%.2fV · %+.2fA", snapshot.batteryVoltageV, snapshot.batteryAmperageA)
         let battColor: NSColor = snapshot.batteryFlowWatts > 0.25
             ? .systemGreen
-            : (snapshot.batteryFlowWatts < -0.25 ? .systemOrange : .labelColor)
+            : (snapshot.batteryFlowWatts < -0.25 ? .systemOrange : Palette.primary)
 
         let sysVal = BatteryFormatter.wattsSpaced(snapshot.systemLoadWatts, signed: false)
         let sysDetail = "Mac Yükü"
@@ -429,7 +443,7 @@ private final class DashboardCanvasView: NSView {
             title: "ADAPTÖR",
             value: adapterVal,
             detail: adapterDetail,
-            valueColor: .labelColor
+            valueColor: Palette.primary
         )
         drawMetricColumn(
             in: NSRect(x: powerCard.minX + 10 + colW, y: colY, width: colW, height: 54),
@@ -487,10 +501,10 @@ private final class DashboardCanvasView: NSView {
             }
             if t >= 42.0 { tempColor = .systemRed }
             else if t >= 37.0 { tempColor = .systemOrange }
-            else { tempColor = .labelColor }
+            else { tempColor = Palette.primary }
         } else {
             tempText = "—"
-            tempColor = .secondaryLabelColor
+            tempColor = Palette.secondary
         }
         drawInfoRow(y: rowY, leftX: infoCard.minX + 12, rightX: infoCard.maxX - 12, label: "Pil Sıcaklığı", value: tempText, valueColor: tempColor)
         rowY += rowStep
@@ -559,7 +573,7 @@ private final class DashboardCanvasView: NSView {
 
     private func drawCardBackground(_ rect: NSRect) {
         let path = NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10)
-        NSColor.controlBackgroundColor.withAlphaComponent(0.42).setFill()
+        Palette.cardFill.setFill()
         path.fill()
         NSColor.separatorColor.withAlphaComponent(0.4).setStroke()
         path.lineWidth = 0.75
@@ -569,7 +583,7 @@ private final class DashboardCanvasView: NSView {
     private func drawMetricColumn(in rect: NSRect, title: String, value: String, detail: String, valueColor: NSColor) {
         let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
-            .foregroundColor: NSColor.tertiaryLabelColor
+            .foregroundColor: Palette.tertiary
         ]
         title.draw(at: NSPoint(x: rect.minX, y: rect.minY), withAttributes: titleAttrs)
 
@@ -581,7 +595,7 @@ private final class DashboardCanvasView: NSView {
 
         let detAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor
+            .foregroundColor: Palette.secondary
         ]
         detail.draw(at: NSPoint(x: rect.minX, y: rect.minY + 35), withAttributes: detAttrs)
     }
@@ -593,7 +607,7 @@ private final class DashboardCanvasView: NSView {
 
         let labelAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium),
-            .foregroundColor: NSColor.tertiaryLabelColor
+            .foregroundColor: Palette.tertiary
         ]
         "Son Ölçümler".draw(at: NSPoint(x: rect.minX, y: rect.minY - 15), withAttributes: labelAttrs)
 
@@ -602,7 +616,7 @@ private final class DashboardCanvasView: NSView {
         rangeStr.draw(at: NSPoint(x: rect.maxX - rSize.width, y: rect.minY - 15), withAttributes: labelAttrs)
 
         ctx.saveGState()
-        ctx.setStrokeColor(NSColor.quaternaryLabelColor.cgColor)
+        ctx.setStrokeColor(NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor)
         ctx.setLineWidth(0.6)
         ctx.move(to: CGPoint(x: rect.minX, y: rect.maxY))
         ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
@@ -665,11 +679,11 @@ private final class DashboardCanvasView: NSView {
         rightX: CGFloat,
         label: String,
         value: String,
-        valueColor: NSColor = .labelColor
+        valueColor: NSColor = Palette.primary
     ) {
         let lblAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor
+            .foregroundColor: Palette.secondary
         ]
         label.draw(at: NSPoint(x: leftX, y: y), withAttributes: lblAttrs)
 
@@ -694,13 +708,13 @@ private final class DashboardCanvasView: NSView {
         if highlight {
             NSColor.systemGreen.withAlphaComponent(0.22).setFill()
         } else if isHovered {
-            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            NSColor.white.withAlphaComponent(0.20).setFill()
         } else {
-            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+            NSColor.white.withAlphaComponent(0.10).setFill()
         }
         path.fill()
 
-        let textColor: NSColor = highlight ? .systemGreen : (isHovered ? .labelColor : .secondaryLabelColor)
+        let textColor: NSColor = highlight ? .systemGreen : (isHovered ? Palette.primary : Palette.secondary)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
             .foregroundColor: textColor

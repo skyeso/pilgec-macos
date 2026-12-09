@@ -9,9 +9,9 @@ if [ ! -d "build/Pilgeç.app" ]; then
   ./build.sh
 fi
 
-VERSION="v0.1-alpha"
-ZIP_OUT="build/Pilgec-${VERSION}-macOS.zip"
-DMG_OUT="build/Pilgec-${VERSION}-macOS.dmg"
+VERSION="v1.0.1"
+ZIP_OUT="build/pilgec-${VERSION}.zip"
+DMG_OUT="build/pilgec-${VERSION}.dmg"
 STAGE="build/dmg_stage"
 
 rm -f "$ZIP_OUT" "$DMG_OUT"
