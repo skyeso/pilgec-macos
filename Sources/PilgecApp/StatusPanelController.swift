@@ -392,15 +392,22 @@ private final class DashboardCanvasView: NSView {
             withAttributes: [.font: subFont, .foregroundColor: Palette.secondary]
         )
 
-        // Durum ve süre satırı
+        // Durum ve süre satırı (tek satıra sığması için dinamik font ölçekleme)
         let durationStr = BatteryFormatter.longDuration(minutes: snapshot.minutesRemaining, flowState: snapshot.flowState)
         let statusLine = "\(snapshot.flowState.statusTitle) · \(durationStr)"
+        let maxStatusWidth = w - pad * 2
+        var statusFontSize: CGFloat = 11.5
+        var statusAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: statusFontSize, weight: .medium),
+            .foregroundColor: Palette.secondary
+        ]
+        while statusFontSize > 9.0 && statusLine.size(withAttributes: statusAttrs).width > maxStatusWidth {
+            statusFontSize -= 0.25
+            statusAttrs[.font] = NSFont.systemFont(ofSize: statusFontSize, weight: .medium)
+        }
         statusLine.draw(
-            at: NSPoint(x: pad, y: 50),
-            withAttributes: [
-                .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
-                .foregroundColor: Palette.secondary
-            ]
+            at: NSPoint(x: pad, y: 50 + (11.5 - statusFontSize) * 0.5),
+            withAttributes: statusAttrs
         )
 
         // İnce pil doluluk çubuğu (y: 73)

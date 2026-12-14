@@ -221,8 +221,9 @@ public enum BatteryFormatter {
         return "\(rem)d"
     }
 
-    public static func longDuration(minutes: Int?, flowState: PowerFlowState) -> String {
-        guard let m = minutes, m > 0, m < 6000 else {
+    public static func longDuration(minutes: Int?, flowState: PowerFlowState, now: Date = Date()) -> String {
+        guard (flowState == .charging || flowState == .discharging),
+              let m = minutes, m > 0, m < 6000 else {
             switch flowState {
             case .charging: return "Süre hesaplanıyor…"
             case .pluggedInFull: return "Tam dolu"
@@ -233,7 +234,32 @@ public enum BatteryFormatter {
         let h = m / 60
         let rem = m % 60
         let timeText = h > 0 ? "\(h) sa \(rem) dk" : "\(rem) dk"
-        return flowState == .charging ? "Dolmasına \(timeText)" : "Kalan ~\(timeText)"
+
+        let targetDate = now.addingTimeInterval(TimeInterval(m * 60))
+        var cal = Calendar(identifier: .gregorian)
+        cal.locale = Locale(identifier: "tr_TR")
+        cal.timeZone = .current
+        let comps = cal.dateComponents([.hour, .minute], from: targetDate)
+        let clockText = String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
+
+        let dayDiff = cal.dateComponents(
+            [.day],
+            from: cal.startOfDay(for: now),
+            to: cal.startOfDay(for: targetDate)
+        ).day ?? 0
+
+        let etaText: String
+        if dayDiff <= 0 {
+            etaText = "(~\(clockText))"
+        } else if dayDiff == 1 {
+            etaText = "(Yarın \(clockText))"
+        } else {
+            etaText = "(+\(dayDiff) gün \(clockText))"
+        }
+
+        return flowState == .charging
+            ? "Dolmasına \(timeText) \(etaText)"
+            : "Kalan ~\(timeText) \(etaText)"
     }
 
     public static func menuBarText(for snap: BatterySnapshot, mode: MenuBarDisplayMode, showDecimal: Bool) -> String {

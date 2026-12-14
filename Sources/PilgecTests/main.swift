@@ -63,6 +63,18 @@ assertTrue(
     "Yüzde + süre metni '%37 · 1s 48d' olmalıydı"
 )
 
+var testCal = Calendar(identifier: .gregorian)
+testCal.timeZone = .current
+let refDate = testCal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 18, minute: 58))!
+assertTrue(
+    BatteryFormatter.longDuration(minutes: 45, flowState: .charging, now: refDate) == "Dolmasına 45 dk (~19:43)",
+    "Bugün dolum tahmini '(~19:43)' içermeliydi"
+)
+assertTrue(
+    BatteryFormatter.longDuration(minutes: 941, flowState: .discharging, now: refDate) == "Kalan ~15 sa 41 dk (Yarın 10:39)",
+    "Ertesi gün bitiş tahmini '(Yarın 10:39)' içermeliydi"
+)
+
 // 4) İkon aç/kapat güvenlik testi
 let tempSuite = UserDefaults(suiteName: "com.eso.pilgec.tests")!
 tempSuite.removePersistentDomain(forName: "com.eso.pilgec.tests")

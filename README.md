@@ -17,13 +17,14 @@
 - **Pil Sağlığı & Sıcaklık:**
   - Ham `mAh` ve `Wh` kapasite (`AppleRawCurrentCapacity` / `AppleRawMaxCapacity` / `DesignCapacity`), şarj döngüsü (`CycleCount`), pil sıcaklığı (`°C` + ömür boyu min/maks) ve adaptör PD bilgileri.
 - **Akıllı Pil Uyarıları:** İsteğe bağlı `%80 Şarj Hatırlatıcısı`, `%100 Tam Dolum` ve `%20 Düşük Pil` bildirimleri.
+- **Tahmini Bitiş & Doluş Saati:** Kalan pil veya dolum süresinin yanında 24 saatlik hedef saati (`(~22:15)` / `(Yarın 10:39)`) gösterir.
 
 ---
 
 ## Kurulum
 
 ### Yöntem 1: Hazır DMG Paketi ile Kurulum
-1. Bu deponun **Releases** sayfasından en güncel `pilgec-v1.0.1.dmg` (veya `.zip`) dosyasını indirin.
+1. Bu deponun **Releases** sayfasından en güncel `pilgec-v1.0.2.dmg` (veya `.zip`) dosyasını indirin.
 2. `.dmg` dosyasını açıp **Pilgeç** simgesini **Applications (Uygulamalar)** klasörüne sürükleyin.
 3. İlk açılışta Gatekeeper uyarısı çıkarsa Terminal'de bir kez şu komutu çalıştırın:
 
