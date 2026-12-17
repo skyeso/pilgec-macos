@@ -90,4 +90,32 @@ let liveReader = BatteryReader()
 let liveSnap = liveReader.readSnapshot()
 assertTrue(liveSnap.percentage >= 0 && liveSnap.percentage <= 100, "Yüzde 0..100 aralığında olmalı")
 
+// 6) Uyku / Gece Pil Kaçağı Takibi testleri
+let sleepSuite = UserDefaults(suiteName: "com.eso.pilgec.sleeptests")!
+sleepSuite.removePersistentDomain(forName: "com.eso.pilgec.sleeptests")
+let sleepTracker = SleepDrainTracker(defaults: sleepSuite)
+assertTrue(sleepTracker.displaySummary == "Henüz kayıt yok", "Başlangıçta 'Henüz kayıt yok' dönmeli")
+
+let preSleepSnap = BatterySnapshot(timestamp: 10_000, percentage: 84, externalConnected: false, currentCapacityMAH: 5200)
+sleepTracker.recordWillSleep(snapshot: preSleepSnap, now: 10_000)
+
+let postWakeDrainSnap = BatterySnapshot(timestamp: 10_000 + (7 * 3600 + 12 * 60), percentage: 81, externalConnected: false, currentCapacityMAH: 5015)
+sleepTracker.recordDidWake(snapshot: postWakeDrainSnap, now: 10_000 + (7 * 3600 + 12 * 60))
+assertTrue(sleepTracker.displaySummary == "-%3 · 7 sa 12 dk (-185 mAh)", "Uyku kaybı formatı '-%3 · 7 sa 12 dk (-185 mAh)' olmalı, alınan: \(sleepTracker.displaySummary)")
+
+// Yeniden başlatma (UserDefaults kalıcılığı) testi
+let reloadedSleepTracker = SleepDrainTracker(defaults: sleepSuite)
+assertTrue(reloadedSleepTracker.displaySummary == "-%3 · 7 sa 12 dk (-185 mAh)", "UserDefaults üzerinden son uyku kaydı korunmalı")
+
+// %0 kayıp testi
+reloadedSleepTracker.recordWillSleep(snapshot: BatterySnapshot(timestamp: 50_000, percentage: 75, externalConnected: false, currentCapacityMAH: 4500), now: 50_000)
+reloadedSleepTracker.recordDidWake(snapshot: BatterySnapshot(timestamp: 50_000 + (6 * 3600 + 40 * 60), percentage: 75, externalConnected: false, currentCapacityMAH: 4500), now: 50_000 + (6 * 3600 + 40 * 60))
+assertTrue(reloadedSleepTracker.displaySummary == "%0 · 6 sa 40 dk", "Sıfır kayıp formatı '%0 · 6 sa 40 dk' olmalı")
+
+// Uykuda şarj olma testi
+reloadedSleepTracker.recordWillSleep(snapshot: BatterySnapshot(timestamp: 90_000, percentage: 40, externalConnected: false, currentCapacityMAH: 2400), now: 90_000)
+reloadedSleepTracker.recordDidWake(snapshot: BatterySnapshot(timestamp: 95_000, percentage: 88, externalConnected: true, currentCapacityMAH: 5300), now: 95_000)
+assertTrue(reloadedSleepTracker.displaySummary == "Uykuda Şarj Oldu (+%48)", "Uykuda şarj formatı 'Uykuda Şarj Oldu (+%48)' olmalı")
+sleepSuite.removePersistentDomain(forName: "com.eso.pilgec.sleeptests")
+
 print("Tüm Pilgeç testleri başarıyla geçti!")

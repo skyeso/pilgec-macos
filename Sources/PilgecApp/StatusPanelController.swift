@@ -1,6 +1,59 @@
 import AppKit
 import PilgecCore
 
+private enum Graphite {
+    static func rgb(_ hex: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat(hex >> 16) / 255, green: CGFloat((hex >> 8) & 255) / 255,
+                blue: CGFloat(hex & 255) / 255, alpha: 1)
+    }
+    static let background = rgb(0x15171C)
+    static let frame = NSColor.white.withAlphaComponent(0.09)
+    static let card = rgb(0x1E2128)
+    static let edge = rgb(0x2C303A)
+    static let button = rgb(0x252932)
+    static let hover = rgb(0x2E333E)
+    static let outline = rgb(0x343946)
+    static let pad: CGFloat = 16, gap: CGFloat = 12, inset: CGFloat = 14
+    static let header: CGFloat = 54, bar: CGFloat = 7, power: CGFloat = 150
+    static let info: CGFloat = 192, action: CGFloat = 24
+    static let height = 2 * pad + header + bar + power + info + action + 4 * gap
+
+    static func cards(width: CGFloat) -> (power: NSRect, info: NSRect) {
+        let first = NSRect(x: pad, y: pad + header + bar + 2 * gap, width: width - 2 * pad, height: power)
+        return (first, NSRect(x: pad, y: first.maxY + gap, width: first.width, height: info))
+    }
+}
+
+private final class GraphiteSurface: NSView {
+    override var isFlipped: Bool { true }
+
+    init(frame: NSRect, card: Bool) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = (card ? Graphite.card : Graphite.background).cgColor
+        layer?.cornerRadius = card ? 12 : 16
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        layer?.borderColor = (card ? Graphite.edge : Graphite.frame).cgColor
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic view only") }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateBorder()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateBorder()
+    }
+
+    private func updateBorder() {
+        layer?.borderWidth = 1 / (window?.backingScaleFactor ?? 1)
+    }
+}
+
 private final class EphemeralHUDPanel: NSPanel {
     var onEscape: (() -> Void)?
 
@@ -23,7 +76,7 @@ private final class EphemeralHUDPanel: NSPanel {
 /// Kapandığında bellekten tamamen silinen (0 MB pencere/katman izi) saf AppKit + CoreGraphics durum paneli.
 public final class StatusPanelController {
     private static let panelWidth: CGFloat = 364
-    private static let panelHeight: CGFloat = 434
+    private static let panelHeight = Graphite.height
 
     private let monitor: PowerMonitor
     private var panel: EphemeralHUDPanel?
@@ -45,6 +98,7 @@ public final class StatusPanelController {
 
     public init(monitor: PowerMonitor) {
         self.monitor = monitor
+        _ = limitEvents
     }
 
     deinit {
@@ -64,13 +118,45 @@ public final class StatusPanelController {
         open(anchorButton: anchorButton)
     }
 
+    private lazy var limitEvents = ChargeLimitEvents { [weak self] in self?.refreshLimit() }
+    private let limitQueue = DispatchQueue(label: "com.eso.pilgec.chargeLimit")
+    private var readingLimit = false
+    private var pendingLimit = false
+    private var systemLimit: Int?
+
+    func refreshLimit() {
+        guard !readingLimit else { pendingLimit = true; return }
+        readingLimit = true
+        let onAC = monitor.latestSnapshot.externalConnected
+        limitQueue.async { [weak self] in
+            let value = SystemChargeLimit.read(onAC: onAC)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.readingLimit = false
+                if self.systemLimit != value {
+                    self.systemLimit = value
+                    self.dashboardView?.chargeLimit = value
+                    self.dashboardView?.needsDisplay = true
+                }
+                if self.pendingLimit {
+                    self.pendingLimit = false
+                    self.refreshLimit()
+                }
+            }
+        }
+    }
+
     public func open(anchorButton: NSStatusBarButton?) {
         closeGeneration &+= 1
         self.anchorStatusButton = anchorButton
 
+        refreshLimit()
         if let existing = panel {
+            dashboardView?.chargeLimit = systemLimit
             positionPanel(existing, relativeTo: anchorButton)
             existing.makeKeyAndOrderFront(nil)
+            installEventMonitors()
+            monitor.setInteractivePanelVisible(true)
             refreshIfVisible()
             onVisibilityChanged?(true)
             return
@@ -85,8 +171,6 @@ public final class StatusPanelController {
         )
         newPanel.isReleasedWhenClosed = false
         newPanel.isOpaque = false
-        // Sabit açık renkli metin paleti kullanıldığı için panel her zaman koyu görünmeli;
-        // aksi halde açık görünümde açık bir materyal üzerinde beyaz yazı okunmaz olurdu.
         newPanel.appearance = NSAppearance(named: .darkAqua)
         newPanel.backgroundColor = .clear
         newPanel.hasShadow = true
@@ -99,32 +183,17 @@ public final class StatusPanelController {
             self?.close()
         }
 
-        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let container: NSView
-        if reduceTransparency {
-            let solid = NSView(frame: rect)
-            solid.wantsLayer = true
-            solid.layer?.cornerRadius = 14
-            solid.layer?.masksToBounds = true
-            solid.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1.0).cgColor
-            container = solid
-        } else {
-            let effect = NSVisualEffectView(frame: rect)
-            effect.material = .popover
-            effect.blendingMode = .behindWindow
-            effect.state = .active
-            effect.wantsLayer = true
-            effect.layer?.cornerRadius = 14
-            effect.layer?.masksToBounds = true
-            container = effect
-        }
+        let container = GraphiteSurface(frame: rect, card: false)
+        let cards = Graphite.cards(width: rect.width)
+        container.addSubview(GraphiteSurface(frame: cards.power, card: true))
+        container.addSubview(GraphiteSurface(frame: cards.info, card: true))
 
         let canvas = DashboardCanvasView(frame: rect)
+        canvas.wantsLayer = true
+        canvas.chargeLimit = systemLimit
         canvas.snapshot = monitor.latestSnapshot
         canvas.historyValues = monitor.history.chronologicalValues
-        canvas.onCopyClicked = { [weak self] in
-            self?.onCopyRequested?()
-        }
+        canvas.sleepRecord = monitor.sleepTracker.lastRecord
         canvas.onSettingsClicked = { [weak self] anchorRect, hostView in
             guard let self = self else { return }
             self.isShowingSubmenu = true
@@ -145,6 +214,7 @@ public final class StatusPanelController {
 
         positionPanel(newPanel, relativeTo: anchorButton)
         newPanel.makeKeyAndOrderFront(nil)
+        newPanel.invalidateShadow()
         installEventMonitors()
 
         monitor.setInteractivePanelVisible(true)
@@ -180,6 +250,7 @@ public final class StatusPanelController {
         guard isVisible, let view = dashboardView else { return }
         view.snapshot = monitor.latestSnapshot
         view.historyValues = monitor.history.chronologicalValues
+        view.sleepRecord = monitor.sleepTracker.lastRecord
         view.needsDisplay = true
     }
 
@@ -201,7 +272,7 @@ public final class StatusPanelController {
 
         var x = round(buttonOnScreen.midX - size.width * 0.5)
         x = max(visible.minX + 8, min(x, visible.maxX - size.width - 8))
-        let y = buttonOnScreen.minY - size.height - 6
+        let y = max(visible.minY + 8, buttonOnScreen.minY - size.height - 6)
 
         targetPanel.setFrameOrigin(NSPoint(x: x, y: y))
     }
@@ -238,7 +309,6 @@ public final class StatusPanelController {
             }
             if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "c" {
                 self?.onCopyRequested?()
-                self?.dashboardView?.flashCopiedState()
                 return nil
             }
             return event
@@ -260,33 +330,28 @@ public final class StatusPanelController {
 // MARK: - Saf CoreGraphics Çizim Tuvali (AutoLayout yok, alt görünüm ağacı yok)
 
 private final class DashboardCanvasView: NSView {
-    /// Panel, `.popover` + `.behindWindow` materyali ile arkasındaki masaüstünü örneklediği için
-    /// arka plan sistem görünümünden bağımsız olarak koyu olabilir. Dinamik (labelColor vb.) renkler
-    /// açık görünümde siyaha yakın çözüldüğünden okunmuyordu; bu yüzden sabit, yüksek kontrastlı
-    /// açık tonlar kullanıyoruz.
+    override var isOpaque: Bool { false }
     private enum Palette {
         static let primary = NSColor(calibratedWhite: 0.97, alpha: 1.0)
         static let secondary = NSColor(calibratedWhite: 0.84, alpha: 1.0)
         static let tertiary = NSColor(calibratedWhite: 0.70, alpha: 1.0)
-        static let cardFill = NSColor(calibratedWhite: 0.0, alpha: 0.22)
     }
 
     var snapshot = BatterySnapshot()
     var historyValues: [Float] = []
-
-    var onCopyClicked: (() -> Void)?
+    var sleepRecord: SleepDrainRecord?
+    var chargeLimit: Int?
+    private var limitRow = NSRect.zero
     var onSettingsClicked: ((NSRect, NSView) -> Void)?
     var onQuitClicked: (() -> Void)?
 
     private enum ActionButtonID {
-        case copy, settings, quit
+        case limit, settings, quit
     }
 
-    private var copyButtonRect: NSRect = .zero
     private var settingsButtonRect: NSRect = .zero
     private var quitButtonRect: NSRect = .zero
     private var hoveredButton: ActionButtonID?
-    private var copiedFlash = false
     private var trackingAreaRef: NSTrackingArea?
 
     override var isFlipped: Bool { true }
@@ -306,19 +371,10 @@ private final class DashboardCanvasView: NSView {
         trackingAreaRef = area
     }
 
-    func flashCopiedState() {
-        copiedFlash = true
-        needsDisplay = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            self?.copiedFlash = false
-            self?.needsDisplay = true
-        }
-    }
-
     override func mouseMoved(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let next: ActionButtonID?
-        if copyButtonRect.contains(pt) { next = .copy }
+        if limitRow.contains(pt) { next = .limit }
         else if settingsButtonRect.contains(pt) { next = .settings }
         else if quitButtonRect.contains(pt) { next = .quit }
         else { next = nil }
@@ -338,9 +394,10 @@ private final class DashboardCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if copyButtonRect.contains(pt) {
-            onCopyClicked?()
-            flashCopiedState()
+        if limitRow.contains(pt) {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
         } else if settingsButtonRect.contains(pt) {
             onSettingsClicked?(settingsButtonRect, self)
         } else if quitButtonRect.contains(pt) {
@@ -357,19 +414,14 @@ private final class DashboardCanvasView: NSView {
     private func drawDashboard() {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let w = bounds.width
-        let pad: CGFloat = 14
+        let pad = Graphite.pad
+        let inset = Graphite.inset
+        let (powerCard, infoCard) = Graphite.cards(width: w)
 
-        // Dış ince çerçeve
-        let outerPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
-        NSColor.separatorColor.withAlphaComponent(0.55).setStroke()
-        outerPath.lineWidth = 1.0
-        outerPath.stroke()
-
-        // 1) ÜST BÖLÜM: Yüzde, Durum ve Pil Çubuğu (y: 14..80)
         let pctString = "%\(snapshot.percentage)"
         let pctFont = NSFont.monospacedDigitSystemFont(ofSize: 30, weight: .bold)
         pctString.draw(
-            at: NSPoint(x: pad, y: 12),
+            at: NSPoint(x: pad, y: pad),
             withAttributes: [.font: pctFont, .foregroundColor: Palette.primary]
         )
 
@@ -379,16 +431,29 @@ private final class DashboardCanvasView: NSView {
         let heroFont = NSFont.monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
         let accentColor = accentColorForState(snapshot.flowState, pct: snapshot.percentage)
 
+        let limit = chargeLimit.flatMap { $0 < 100 ? $0 : nil }
+        if let target = limit {
+            let label = "Sınır %\(target)"
+            let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            let size = label.size(withAttributes: [.font: font])
+            let x = pad + pctString.size(withAttributes: [.font: pctFont]).width + 8
+            let pill = NSRect(x: x, y: pad + 8, width: ceil(size.width) + 14, height: 20)
+            accentColor.withAlphaComponent(0.15).setFill()
+            NSBezierPath(roundedRect: pill, xRadius: 10, yRadius: 10).fill()
+            label.draw(at: NSPoint(x: pill.minX + 7, y: pill.midY - size.height / 2),
+                       withAttributes: [.font: font, .foregroundColor: Palette.primary])
+        }
+
         let heroSize = heroWattStr.size(withAttributes: [.font: heroFont])
         heroWattStr.draw(
-            at: NSPoint(x: w - pad - heroSize.width, y: 15),
+            at: NSPoint(x: w - pad - heroSize.width, y: pad + 2),
             withAttributes: [.font: heroFont, .foregroundColor: accentColor]
         )
 
         let subFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         let subSize = heroSubLabel.size(withAttributes: [.font: subFont])
         heroSubLabel.draw(
-            at: NSPoint(x: w - pad - subSize.width, y: 39),
+            at: NSPoint(x: w - pad - subSize.width, y: pad + 26),
             withAttributes: [.font: subFont, .foregroundColor: Palette.secondary]
         )
 
@@ -406,12 +471,12 @@ private final class DashboardCanvasView: NSView {
             statusAttrs[.font] = NSFont.systemFont(ofSize: statusFontSize, weight: .medium)
         }
         statusLine.draw(
-            at: NSPoint(x: pad, y: 50 + (11.5 - statusFontSize) * 0.5),
+            at: NSPoint(x: pad, y: pad + 39 + (11.5 - statusFontSize) * 0.5),
             withAttributes: statusAttrs
         )
 
-        // İnce pil doluluk çubuğu (y: 73)
-        let barRect = NSRect(x: pad, y: 73, width: w - pad * 2, height: 7)
+        // İnce pil doluluk çubuğu
+        let barRect = NSRect(x: pad, y: pad + Graphite.header + Graphite.gap, width: w - pad * 2, height: Graphite.bar)
         let barTrack = NSBezierPath(roundedRect: barRect, xRadius: 3.5, yRadius: 3.5)
         NSColor(calibratedWhite: 1.0, alpha: 0.16).setFill()
         barTrack.fill()
@@ -421,13 +486,17 @@ private final class DashboardCanvasView: NSView {
         let barFill = NSBezierPath(roundedRect: fillRect, xRadius: 3.5, yRadius: 3.5)
         accentColor.setFill()
         barFill.fill()
+        if let target = limit {
+            let x = (barRect.minX + barRect.width * CGFloat(target) / 100).rounded()
+            let tick = NSRect(x: x - 1, y: barRect.minY - 2, width: 2, height: barRect.height + 4)
+            Palette.primary.setFill()
+            NSBezierPath(roundedRect: tick, xRadius: 1, yRadius: 1).fill()
+        }
 
-        // 2) CANLI WATT KIRILIMI + MİNİ GRAFİK KARTI (y: 92..234)
-        let powerCard = NSRect(x: pad, y: 92, width: w - pad * 2, height: 142)
-        drawCardBackground(powerCard)
+        // 2) CANLI WATT KIRILIMI + MİNİ GRAFİK KARTI
 
-        let colW = (powerCard.width - 20) / 3.0
-        let colY = powerCard.minY + 10
+        let colW = (powerCard.width - 2 * inset) / 3.0
+        let colY = powerCard.minY + inset
 
         let adapterVal = snapshot.externalConnected
             ? BatteryFormatter.wattsSpaced(snapshot.adapterInputWatts, signed: false)
@@ -446,56 +515,54 @@ private final class DashboardCanvasView: NSView {
         let sysDetail = "Mac Yükü"
 
         drawMetricColumn(
-            in: NSRect(x: powerCard.minX + 10, y: colY, width: colW, height: 54),
+            in: NSRect(x: powerCard.minX + inset, y: colY, width: colW, height: 54),
             title: "ADAPTÖR",
             value: adapterVal,
             detail: adapterDetail,
             valueColor: Palette.primary
         )
         drawMetricColumn(
-            in: NSRect(x: powerCard.minX + 10 + colW, y: colY, width: colW, height: 54),
+            in: NSRect(x: powerCard.minX + inset + colW, y: colY, width: colW, height: 54),
             title: "PİL AKIŞI",
             value: battVal,
             detail: battDetail,
             valueColor: battColor
         )
         drawMetricColumn(
-            in: NSRect(x: powerCard.minX + 10 + colW * 2, y: colY, width: colW, height: 54),
+            in: NSRect(x: powerCard.minX + inset + colW * 2, y: colY, width: colW, height: 54),
             title: "SİSTEM",
             value: sysVal,
             detail: sysDetail,
             valueColor: .systemBlue
         )
 
-        let dividerY = powerCard.minY + 68
+        let dividerY = colY + 58
         ctx.saveGState()
         ctx.setStrokeColor(NSColor.separatorColor.withAlphaComponent(0.45).cgColor)
         ctx.setLineWidth(0.5)
-        ctx.move(to: CGPoint(x: powerCard.minX + 10, y: dividerY))
-        ctx.addLine(to: CGPoint(x: powerCard.maxX - 10, y: dividerY))
+        ctx.move(to: CGPoint(x: powerCard.minX + inset, y: dividerY))
+        ctx.addLine(to: CGPoint(x: powerCard.maxX - inset, y: dividerY))
         ctx.strokePath()
         ctx.restoreGState()
 
-        let sparkRect = NSRect(x: powerCard.minX + 10, y: dividerY + 20, width: powerCard.width - 20, height: 44)
+        let sparkRect = NSRect(x: powerCard.minX + inset, y: dividerY + 20, width: powerCard.width - 2 * inset, height: 44)
         drawSparkline(in: sparkRect, values: historyValues, color: accentColor, ctx: ctx)
 
-        // 3) PİL SAĞLIĞI VE DONANIM KARTI (y: 244..388)
-        let infoCard = NSRect(x: pad, y: 244, width: w - pad * 2, height: 144)
-        drawCardBackground(infoCard)
+        // 3) PİL SAĞLIĞI VE DONANIM KARTI
 
-        var rowY = infoCard.minY + 10
+        var rowY = infoCard.minY + inset
         let rowStep: CGFloat = 25
 
         let healthStr = String(format: "%%%.1f (%d / %d mAh)", snapshot.healthPercent, snapshot.maxCapacityMAH, snapshot.designCapacityMAH)
-        drawInfoRow(y: rowY, leftX: infoCard.minX + 12, rightX: infoCard.maxX - 12, label: "Pil Sağlığı", value: healthStr)
+        drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset, label: "Pil Sağlığı", value: healthStr)
         rowY += rowStep
 
         let capStr = String(format: "%d mAh (~%.1f / %.1f Wh)", snapshot.currentCapacityMAH, snapshot.estimatedCurrentEnergyWh, snapshot.estimatedMaxEnergyWh)
-        drawInfoRow(y: rowY, leftX: infoCard.minX + 12, rightX: infoCard.maxX - 12, label: "Doluluk Miktarı", value: capStr)
+        drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset, label: "Doluluk Miktarı", value: capStr)
         rowY += rowStep
 
         let cycleStr = "\(snapshot.cycleCount) / \(snapshot.designCycleCount) döngü"
-        drawInfoRow(y: rowY, leftX: infoCard.minX + 12, rightX: infoCard.maxX - 12, label: "Şarj Döngüsü", value: cycleStr)
+        drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset, label: "Şarj Döngüsü", value: cycleStr)
         rowY += rowStep
 
         let tempText: String
@@ -513,7 +580,7 @@ private final class DashboardCanvasView: NSView {
             tempText = "—"
             tempColor = Palette.secondary
         }
-        drawInfoRow(y: rowY, leftX: infoCard.minX + 12, rightX: infoCard.maxX - 12, label: "Pil Sıcaklığı", value: tempText, valueColor: tempColor)
+        drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset, label: "Pil Sıcaklığı", value: tempText, valueColor: tempColor)
         rowY += rowStep
 
         let adapterSummary: String
@@ -527,24 +594,47 @@ private final class DashboardCanvasView: NSView {
         } else {
             adapterSummary = "Adaptör Takılı Değil"
         }
-        drawInfoRow(y: rowY, leftX: infoCard.minX + 12, rightX: infoCard.maxX - 12, label: "Güç Kaynağı", value: adapterSummary)
+        drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset, label: "Güç Kaynağı", value: adapterSummary)
+        rowY += rowStep
+        limitRow = NSRect(x: infoCard.minX + 8, y: rowY - 5, width: infoCard.width - 16, height: rowStep)
+        let limitText = chargeLimit.map { $0 == 100 ? "Kapalı (%100)" : "%\($0)" } ?? "Okunamadı"
+        drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset,
+                    label: "Şarj Sınırı ↗", value: limitText,
+                    valueColor: hoveredButton == .limit ? accentColor : Palette.primary)
+        rowY += rowStep
 
-        // 4) ALT ÇUBUK: Sağda Eylem Düğmeleri, Solda Pembe Mesaj (y: 400..422)
-        let footY: CGFloat = 400
-        let btnH: CGFloat = 22
+        let sleepText: String
+        let sleepColor: NSColor
+        if let rec = sleepRecord {
+            sleepText = rec.formattedSummary
+            if rec.chargedDuringSleep {
+                sleepColor = .systemTeal
+            } else {
+                let loss = rec.startPercentage - rec.endPercentage
+                if loss >= 5 { sleepColor = .systemOrange }
+                else if loss == 0 { sleepColor = .systemGreen }
+                else { sleepColor = Palette.primary }
+            }
+        } else {
+            sleepText = "Henüz kayıt yok"
+            sleepColor = Palette.tertiary
+        }
+        drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset, label: "Son Uyku Kaçağı", value: sleepText, valueColor: sleepColor)
+
+        // 4) ALT ÇUBUK: Sağda Eylem Düğmeleri, Solda Pembe Mesaj
+        let footY = infoCard.maxY + Graphite.gap
+        let btnH = Graphite.action
         let quitW: CGFloat = 42
         let setW: CGFloat = 56
-        let copyW: CGFloat = copiedFlash ? 64 : 52
         let gap: CGFloat = 5
 
         quitButtonRect = NSRect(x: w - pad - quitW, y: footY, width: quitW, height: btnH)
         settingsButtonRect = NSRect(x: quitButtonRect.minX - gap - setW, y: footY, width: setW, height: btnH)
-        copyButtonRect = NSRect(x: settingsButtonRect.minX - gap - copyW, y: footY, width: copyW, height: btnH)
 
         // Pembe yazı: tam sığacak şekilde dinamik font ölçümü
         let loveText = "Ensar Sudeyi çok seviyor."
         let pinkColor = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.64, alpha: 1.0)
-        let maxTextWidth = max(80, copyButtonRect.minX - pad - 10)
+        let maxTextWidth = max(80, settingsButtonRect.minX - pad - 10)
         var fontSize: CGFloat = 11.5
         var loveAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
@@ -556,13 +646,12 @@ private final class DashboardCanvasView: NSView {
         }
         let loveSize = loveText.size(withAttributes: loveAttrs)
         loveText.draw(
-            at: NSPoint(x: pad + 2, y: footY + (btnH - loveSize.height) * 0.5),
+            at: NSPoint(x: pad, y: footY + (btnH - loveSize.height) * 0.5),
             withAttributes: loveAttrs
         )
 
-        drawPillButton(rect: copyButtonRect, title: copiedFlash ? "Kopyalandı" : "Kopyala", isHovered: hoveredButton == .copy, highlight: copiedFlash)
-        drawPillButton(rect: settingsButtonRect, title: "Ayarlar ▾", isHovered: hoveredButton == .settings, highlight: false)
-        drawPillButton(rect: quitButtonRect, title: "Çıkış", isHovered: hoveredButton == .quit, highlight: false)
+        drawPillButton(rect: settingsButtonRect, title: "Ayarlar ▾", isHovered: hoveredButton == .settings)
+        drawPillButton(rect: quitButtonRect, title: "Çıkış", isHovered: hoveredButton == .quit)
     }
 
     private func accentColorForState(_ state: PowerFlowState, pct: Int) -> NSColor {
@@ -578,13 +667,13 @@ private final class DashboardCanvasView: NSView {
         }
     }
 
-    private func drawCardBackground(_ rect: NSRect) {
-        let path = NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10)
-        Palette.cardFill.setFill()
-        path.fill()
-        NSColor.separatorColor.withAlphaComponent(0.4).setStroke()
-        path.lineWidth = 0.75
-        path.stroke()
+    private func drawSurface(_ rect: NSRect, radius: CGFloat, fill: NSColor, border: NSColor) {
+        let pixel = 1 / (window?.backingScaleFactor ?? 1)
+        border.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        fill.setFill()
+        NSBezierPath(roundedRect: rect.insetBy(dx: pixel, dy: pixel),
+                     xRadius: radius - pixel, yRadius: radius - pixel).fill()
     }
 
     private func drawMetricColumn(in rect: NSRect, title: String, value: String, detail: String, valueColor: NSColor) {
@@ -698,7 +787,8 @@ private final class DashboardCanvasView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
             .foregroundColor: valueColor
         ]
-        let maxValWidth = max(80, rightX - leftX - 96)
+        let labelWidth = label.size(withAttributes: lblAttrs).width
+        let maxValWidth = max(80, rightX - leftX - labelWidth - 12)
         var displayVal = value
         if displayVal.size(withAttributes: valAttrs).width > maxValWidth {
             while displayVal.count > 6 && (displayVal + "…").size(withAttributes: valAttrs).width > maxValWidth {
@@ -710,18 +800,11 @@ private final class DashboardCanvasView: NSView {
         displayVal.draw(at: NSPoint(x: rightX - vSize.width, y: y), withAttributes: valAttrs)
     }
 
-    private func drawPillButton(rect: NSRect, title: String, isHovered: Bool, highlight: Bool) {
-        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        if highlight {
-            NSColor.systemGreen.withAlphaComponent(0.22).setFill()
-        } else if isHovered {
-            NSColor.white.withAlphaComponent(0.20).setFill()
-        } else {
-            NSColor.white.withAlphaComponent(0.10).setFill()
-        }
-        path.fill()
+    private func drawPillButton(rect: NSRect, title: String, isHovered: Bool) {
+        drawSurface(rect, radius: 6, fill: isHovered ? Graphite.hover : Graphite.button,
+                    border: Graphite.outline)
 
-        let textColor: NSColor = highlight ? .systemGreen : (isHovered ? Palette.primary : Palette.secondary)
+        let textColor: NSColor = isHovered ? Palette.primary : Palette.secondary
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
             .foregroundColor: textColor

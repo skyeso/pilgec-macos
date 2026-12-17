@@ -21,9 +21,10 @@ let package = Package(
                 .linkedFramework("Foundation")
             ]
         ),
+        .target(name: "ChargeReader"),
         .executableTarget(
             name: "Pilgec",
-            dependencies: ["PilgecCore"],
+            dependencies: ["PilgecCore", "ChargeReader"],
             path: "Sources/PilgecApp",
             linkerSettings: [
                 .linkedFramework("AppKit"),

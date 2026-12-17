@@ -292,7 +292,7 @@ public enum BatteryFormatter {
         }
     }
 
-    public static func clipboardSummary(for snap: BatterySnapshot) -> String {
+    public static func clipboardSummary(for snap: BatterySnapshot, sleepSummary: String? = nil) -> String {
         var lines: [String] = []
         lines.append("Pilgeç — Anlık MacBook Güç Raporu")
         lines.append("Durum: %\(snap.percentage) (\(snap.flowState.statusTitle)) — \(longDuration(minutes: snap.minutesRemaining, flowState: snap.flowState))")
@@ -308,6 +308,9 @@ public enum BatteryFormatter {
         if let adapter = snap.adapterName {
             let rated = snap.adapterRatedWatts.map { " (\($0)W)" } ?? ""
             lines.append("Adaptör: \(adapter)\(rated)")
+        }
+        if let sleepSummary = sleepSummary, !sleepSummary.isEmpty {
+            lines.append("Son Uyku Kaçağı: \(sleepSummary)")
         }
         return lines.joined(separator: "\n")
     }

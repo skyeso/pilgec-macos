@@ -17,10 +17,13 @@ public final class PowerMonitor {
 
     public private(set) var latestSnapshot: BatterySnapshot
     public private(set) var history = PowerHistoryRingBuffer(capacity: 60)
+    public let sleepTracker: SleepDrainTracker
+    public var onPowerEvent: (() -> Void)?
     public var onUpdate: ((BatterySnapshot) -> Void)?
 
-    public init(settings: AppSettings = .shared) {
+    public init(settings: AppSettings = .shared, sleepTracker: SleepDrainTracker = .shared) {
         self.settings = settings
+        self.sleepTracker = sleepTracker
         self.latestSnapshot = BatterySnapshot()
     }
 
@@ -63,6 +66,24 @@ public final class PowerMonitor {
             rebuildTimer()
             sampleNow()
         }
+    }
+
+    public func recordSystemWillSleep() {
+        let snap = reader.readSnapshot()
+        latestSnapshot = snap
+        sleepTracker.recordWillSleep(snapshot: snap)
+        isSleeping = true
+        cancelTimer()
+    }
+
+    public func recordSystemDidWake() {
+        isSleeping = false
+        let snap = reader.readSnapshot()
+        latestSnapshot = snap
+        history.append(snap.primaryActiveWatts)
+        sleepTracker.recordDidWake(snapshot: snap)
+        rebuildTimer()
+        onUpdate?(snap)
     }
 
     public func sampleNow() {
@@ -110,6 +131,7 @@ public final class PowerMonitor {
             guard let context = context else { return }
             let monitor = Unmanaged<PowerMonitor>.fromOpaque(context).takeUnretainedValue()
             monitor.sampleNow()
+            monitor.onPowerEvent?()
         }, selfPtr) {
             iopsRunLoopSource = src
             CFRunLoopAddSource(CFRunLoopGetMain(), src.takeUnretainedValue(), .commonModes)
@@ -129,6 +151,7 @@ public final class PowerMonitor {
                     guard let refcon = refcon else { return }
                     let monitor = Unmanaged<PowerMonitor>.fromOpaque(refcon).takeUnretainedValue()
                     monitor.sampleNow()
+                    monitor.onPowerEvent?()
                 },
                 selfPtr,
                 &interestNotification

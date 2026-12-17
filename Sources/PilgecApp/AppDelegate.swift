@@ -5,9 +5,9 @@ import UserNotifications
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let showPanelNotification = Notification.Name("com.eso.pilgec.showPanel")
 
-    private var statusItem: NSStatusItem!
-    private var monitor: PowerMonitor!
-    private var panelController: StatusPanelController!
+    private var statusItem: NSStatusItem?
+    private var monitor: PowerMonitor?
+    private var panelController: StatusPanelController?
 
     // Gereksiz NSStatusBarButton yeniden çizimlerini önleyen önbellek
     private var lastRenderedTitle: String?
@@ -23,10 +23,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
 
-        monitor = PowerMonitor(settings: .shared)
-        panelController = StatusPanelController(monitor: monitor)
+        let powerMonitor = PowerMonitor(settings: .shared)
+        monitor = powerMonitor
+        panelController = StatusPanelController(monitor: powerMonitor)
 
-        SettingsMenuHandler.shared.monitor = monitor
+        SettingsMenuHandler.shared.monitor = powerMonitor
         SettingsMenuHandler.shared.onCopyReport = { [weak self] in
             self?.copyCurrentReport()
         }
@@ -42,7 +43,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        monitor.start()
+        powerMonitor.onPowerEvent = { [weak self] in self?.panelController?.refreshLimit() }
+        powerMonitor.start()
+        panelController?.refreshLimit()
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -80,19 +83,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupStatusBarItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        guard let button = statusItem.button else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        guard let button = item.button else { return }
         button.target = self
         button.action = #selector(statusBarClicked(_:))
         button.sendAction(on: [.leftMouseDown, .rightMouseUp])
     }
 
     private func setupCallbacks() {
-        monitor.onUpdate = { [weak self] snapshot in
-            guard let self = self else { return }
-            self.updateStatusBar(with: snapshot)
-            self.evaluateThresholdAlerts(with: snapshot)
-            self.panelController.refreshIfVisible()
+        monitor?.onUpdate = { [weak self] snapshot in
+            let apply = {
+                guard let self = self else { return }
+                self.updateStatusBar(with: snapshot)
+                self.evaluateThresholdAlerts(with: snapshot)
+                self.panelController?.refreshIfVisible()
+            }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.async(execute: apply)
+            }
         }
 
         AppSettings.shared.onChange = { [weak self] in
@@ -100,33 +111,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self.lastRenderedTitle = nil
             self.lastRenderedSymbol = nil
             self.lastRenderedShowIcon = nil
-            self.monitor.reconfigure()
-            self.panelController.refreshIfVisible()
+            self.monitor?.reconfigure()
+            self.panelController?.refreshIfVisible()
         }
 
-        panelController.onVisibilityChanged = { [weak self] visible in
+        panelController?.onVisibilityChanged = { [weak self] visible in
             self?.statusItem?.button?.highlight(visible)
         }
 
-        panelController.onCopyRequested = { [weak self] in
+        panelController?.onCopyRequested = { [weak self] in
             self?.copyCurrentReport()
         }
     }
 
     private func setupSleepWakeObservers() {
         let ws = NSWorkspace.shared.notificationCenter
-        ws.addObserver(self, selector: #selector(handleSleep), name: NSWorkspace.willSleepNotification, object: nil)
-        ws.addObserver(self, selector: #selector(handleSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
-        ws.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.didWakeNotification, object: nil)
-        ws.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleSystemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleSystemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleScreenDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleScreenDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
     }
 
-    @objc private func handleSleep() {
+    @objc private func handleSystemWillSleep() {
+        panelController?.close()
+        monitor?.recordSystemWillSleep()
+    }
+
+    @objc private func handleSystemDidWake() {
+        monitor?.recordSystemDidWake()
+        panelController?.refreshIfVisible()
+    }
+
+    @objc private func handleScreenDidSleep() {
         panelController?.close()
         monitor?.setSleeping(true)
     }
 
-    @objc private func handleWake() {
+    @objc private func handleScreenDidWake() {
         monitor?.setSleeping(false)
     }
 
@@ -171,10 +192,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             if rawText.isEmpty {
                 button.attributedTitle = NSAttributedString(string: "")
                 button.imagePosition = .imageOnly
-                statusItem.length = NSStatusItem.squareLength
+                statusItem?.length = NSStatusItem.squareLength
             } else {
                 button.imagePosition = shouldShowIcon ? .imageLeading : .noImage
-                statusItem.length = NSStatusItem.variableLength
+                statusItem?.length = NSStatusItem.variableLength
                 let font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: font,
@@ -247,7 +268,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func copyCurrentReport() {
-        let report = BatteryFormatter.clipboardSummary(for: monitor.latestSnapshot)
+        guard let monitor = monitor else { return }
+        let report = BatteryFormatter.clipboardSummary(
+            for: monitor.latestSnapshot,
+            sleepSummary: monitor.sleepTracker.displaySummary
+        )
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(report, forType: .string)
@@ -255,20 +280,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func statusBarClicked(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else {
-            panelController.toggleFromStatusBar(anchorButton: sender)
+            panelController?.toggleFromStatusBar(anchorButton: sender)
             return
         }
 
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
-            if panelController.isVisible {
-                panelController.close()
+            if panelController?.isVisible == true {
+                panelController?.close()
             }
             let menu = SettingsMenuHandler.shared.buildMenu()
-            statusItem.menu = menu
+            statusItem?.menu = menu
             sender.performClick(nil)
-            statusItem.menu = nil
+            statusItem?.menu = nil
         } else {
-            panelController.toggleFromStatusBar(anchorButton: sender)
+            panelController?.toggleFromStatusBar(anchorButton: sender)
         }
     }
 }
