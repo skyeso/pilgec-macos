@@ -318,7 +318,6 @@ public enum BatteryFormatter {
             return "%100"
         }
     }
-
     public static func clipboardSummary(for snap: BatterySnapshot, sleepSummary: String? = nil) -> String {
         var lines: [String] = []
         lines.append("Pilgeç — Anlık MacBook Güç Raporu")

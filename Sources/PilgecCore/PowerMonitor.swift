@@ -20,6 +20,7 @@ public final class PowerMonitor {
     public private(set) var latestSnapshot: BatterySnapshot
     public private(set) var history = PowerHistoryRingBuffer(capacity: 60)
     public let sleepTracker: SleepDrainTracker
+    public var onPowerEvent: (() -> Void)?
     public var onUpdate: ((BatterySnapshot) -> Void)?
 
     public init(settings: AppSettings = .shared, sleepTracker: SleepDrainTracker = .shared) {
@@ -105,6 +106,7 @@ public final class PowerMonitor {
     /// Güç kaynağı (adaptör tak/çıkar) bildirimi geldiğinde anında örnekler ve USB-C PD anlaşması sonrası (~2 sn) tek seferlik tazeler.
     private func handlePowerSourceEvent() {
         sampleNow()
+        onPowerEvent?()
         schedulePostAdapterChangeRefresh()
     }
 
@@ -178,6 +180,7 @@ public final class PowerMonitor {
                     guard let refcon = refcon else { return }
                     let monitor = Unmanaged<PowerMonitor>.fromOpaque(refcon).takeUnretainedValue()
                     monitor.sampleNow()
+                    monitor.onPowerEvent?()
                 },
                 selfPtr,
                 &interestNotification

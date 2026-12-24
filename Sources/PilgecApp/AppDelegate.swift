@@ -58,7 +58,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
+        powerMonitor.onPowerEvent = { [weak self] in self?.panelController?.refreshLimit() }
         powerMonitor.start()
+        panelController?.refreshLimit()
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
