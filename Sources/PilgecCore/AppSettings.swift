@@ -35,8 +35,8 @@ public enum RefreshIntervalPreset: Int, CaseIterable, Sendable {
     public var title: String {
         switch self {
         case .fast1s:     return "1 saniye (Anlık)"
-        case .balanced2s: return "2 saniye (Dengeli)"
-        case .eco3s:      return "3 saniye (Tüy Modu - Önerilen)"
+        case .balanced2s: return "2 saniye (Dengeli - Önerilen)"
+        case .eco3s:      return "3 saniye (Tüy Modu)"
         case .ultraEco5s: return "5 saniye (Tasarruf)"
         case .minimal10s: return "10 saniye (En Az Uyanma)"
         }
@@ -79,8 +79,8 @@ public final class AppSettings {
             self.showMenuBarIcon = defaults.bool(forKey: Keys.showMenuBarIcon)
         }
 
-        let rawRefresh = defaults.object(forKey: Keys.refreshInterval) as? Int ?? RefreshIntervalPreset.eco3s.rawValue
-        self.refreshInterval = RefreshIntervalPreset(rawValue: rawRefresh) ?? .eco3s
+        let rawRefresh = defaults.object(forKey: Keys.refreshInterval) as? Int ?? RefreshIntervalPreset.balanced2s.rawValue
+        self.refreshInterval = RefreshIntervalPreset(rawValue: rawRefresh) ?? .balanced2s
 
         self.notifyAt80Percent = defaults.bool(forKey: Keys.notifyAt80)
         self.notifyWhenFull = defaults.bool(forKey: Keys.notifyFull)

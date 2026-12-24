@@ -1,6 +1,6 @@
 # Pilgeç — Ultra Hafif macOS Pil & Canlı Güç (Watt) İzleyici ⚡
 
-> **Alpha Sürüm 0.1** · *Ensar Gemici katkılarıyla*
+> **Sürüm 1.1.0** · *Ensar Gemici katkılarıyla*
 
 **Pilgeç**, Apple Silicon ve Intel MacBook'lar için **saf Swift + AppKit + IOKit** ile geliştirilmiş **tüy kadar hafif** (`~100 KB` ikili boyut, `%0.0` boşta CPU, `0 MB` arka plan pencere belleği) yerel bir macOS menü çubuğu pil ve anlık güç (Watt) izleme uygulamasıdır.
 
@@ -24,7 +24,7 @@
 ## Kurulum
 
 ### Yöntem 1: Hazır DMG Paketi ile Kurulum
-1. Bu deponun **Releases** sayfasından en güncel `pilgec-v1.0.2.dmg` (veya `.zip`) dosyasını indirin.
+1. Bu deponun **Releases** sayfasından en güncel `pilgec-v1.1.0.dmg` (veya `.zip`) dosyasını indirin.
 2. `.dmg` dosyasını açıp **Pilgeç** simgesini **Applications (Uygulamalar)** klasörüne sürükleyin.
 3. İlk açılışta Gatekeeper uyarısı çıkarsa Terminal'de bir kez şu komutu çalıştırın:
 

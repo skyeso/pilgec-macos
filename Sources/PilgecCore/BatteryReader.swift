@@ -6,6 +6,7 @@ import IOKit.ps
 public final class BatteryReader {
     private var batteryService: io_service_t = IO_OBJECT_NULL
     private var packService: io_registry_entry_t = IO_OBJECT_NULL
+    private let smc = SMCReader()
 
     public init() {
         openServicesIfNeeded()
@@ -146,10 +147,15 @@ public final class BatteryReader {
             ?? 0
 
         let batteryVoltageV = Double(max(0, voltageMV)) / 1000.0
-        let batteryAmperageA = Double(amperageMA) / 1000.0
+        var batteryAmperageA = Double(amperageMA) / 1000.0
         let computedBatteryWatts = (Double(voltageMV) * Double(amperageMA)) / 1_000_000.0
 
-        // 3) Apple Silicon PowerTelemetryData (anlık mW/mV/mA ölçümü)
+        // 3) AppleSMC anlık sensörleri (`PSTR`, `PDTR`, `VD0R`, `ID0R`) + AppleSmartBattery PowerTelemetryData yedeği
+        let smcSysWatts = smc.readDouble(.systemTotalWatts).flatMap { ($0 > 0.05 && $0 < 300.0) ? $0 : nil }
+        let smcAdapterWatts = smc.readDouble(.adapterInputWatts).flatMap { ($0 > 0.05 && $0 < 300.0) ? $0 : nil }
+        let smcAdapterVolts = smc.readDouble(.adapterVoltage).flatMap { ($0 > 0.5 && $0 < 60.0) ? $0 : nil }
+        let smcAdapterAmps = smc.readDouble(.adapterCurrent).flatMap { ($0 >= 0.01 && $0 < 20.0) ? $0 : nil }
+
         let telemetry = props["PowerTelemetryData"] as? [String: Any]
         let rawSysPowerInMW = Self.signedInt64(telemetry?["SystemPowerIn"]) ?? 0
         let rawSysLoadMW = Self.signedInt64(telemetry?["SystemLoad"]) ?? 0
@@ -157,46 +163,91 @@ public final class BatteryReader {
         let rawSysVoltInMV = Self.signedInt64(telemetry?["SystemVoltageIn"]) ?? 0
         let rawSysCurrInMA = Self.signedInt64(telemetry?["SystemCurrentIn"]) ?? 0
 
-        // Pil net güç akışı (+ şarj, - deşarj)
-        var batteryFlowWatts = computedBatteryWatts
+        // AppleSmartBattery yedek pil net güç akışı (+ şarj, - deşarj)
+        var smartBatteryFlowWatts = computedBatteryWatts
         if let tBattMW = rawTelemetryBattMW, abs(tBattMW) < 260_000, tBattMW != 0 {
             let tWatts = Double(tBattMW) / 1000.0
             if amperageMA < 0 && tWatts > 0 {
-                batteryFlowWatts = -tWatts
+                smartBatteryFlowWatts = -tWatts
             } else {
-                batteryFlowWatts = tWatts
+                smartBatteryFlowWatts = tWatts
             }
         }
         if !isCharging && externalConnected && abs(amperageMA) < 15 {
-            batteryFlowWatts = 0.0
+            smartBatteryFlowWatts = 0.0
         }
 
-        // Adaptör giriş gücü ve Mac sistem yükü
+        // Adaptör giriş gücü, Mac sistem yükü ve tutarlı pil akışı
         let adapterInputWatts: Double
         let adapterVoltageV: Double
         let adapterCurrentA: Double
+        let systemLoadWatts: Double
+        var batteryFlowWatts: Double
+
         if externalConnected {
-            if rawSysPowerInMW > 0 && rawSysPowerInMW < 300_000 {
+            if let smcIn = smcAdapterWatts {
+                adapterInputWatts = smcIn
+            } else if let v = smcAdapterVolts, let a = smcAdapterAmps, (v * a) > 0.05, (v * a) < 300.0 {
+                adapterInputWatts = v * a
+            } else if rawSysPowerInMW > 0 && rawSysPowerInMW < 300_000 {
                 adapterInputWatts = Double(rawSysPowerInMW) / 1000.0
             } else {
-                let fallbackSys = rawSysLoadMW > 0 && rawSysLoadMW < 250_000 ? Double(rawSysLoadMW) / 1000.0 : 0.0
-                adapterInputWatts = max(0.0, fallbackSys + max(0.0, batteryFlowWatts))
+                let fallbackSys = smcSysWatts ?? (rawSysLoadMW > 0 && rawSysLoadMW < 250_000 ? Double(rawSysLoadMW) / 1000.0 : 0.0)
+                adapterInputWatts = max(0.0, fallbackSys + max(0.0, smartBatteryFlowWatts))
             }
-            adapterVoltageV = rawSysVoltInMV > 0 ? Double(rawSysVoltInMV) / 1000.0 : 0.0
-            adapterCurrentA = rawSysCurrInMA > 0 ? Double(rawSysCurrInMA) / 1000.0 : 0.0
+
+            adapterVoltageV = smcAdapterVolts ?? (rawSysVoltInMV > 0 ? Double(rawSysVoltInMV) / 1000.0 : 0.0)
+            if let smcAmps = smcAdapterAmps {
+                adapterCurrentA = smcAmps
+            } else if rawSysCurrInMA > 0 {
+                adapterCurrentA = Double(rawSysCurrInMA) / 1000.0
+            } else if adapterVoltageV > 0.5 && adapterInputWatts > 0.05 {
+                adapterCurrentA = adapterInputWatts / adapterVoltageV
+            } else {
+                adapterCurrentA = 0.0
+            }
+
+            if let smcSys = smcSysWatts {
+                systemLoadWatts = smcSys
+            } else if rawSysLoadMW > 0 && rawSysLoadMW < 260_000 {
+                systemLoadWatts = Double(rawSysLoadMW) / 1000.0
+            } else {
+                systemLoadWatts = max(0.0, adapterInputWatts - max(0.0, smartBatteryFlowWatts))
+            }
+
+            // SMC hem adaptör hem sistem gücünü anlık veriyorsa pil akışını da 30 sn gecikmesiz tutarlı hesapla
+            if let smcIn = smcAdapterWatts, let smcSys = smcSysWatts, smcIn >= 1.0 {
+                let netFlow = smcIn - smcSys
+                if fullyCharged || (!isCharging && abs(netFlow) < 1.5 && abs(amperageMA) < 50) {
+                    batteryFlowWatts = 0.0
+                } else {
+                    batteryFlowWatts = netFlow
+                }
+                if batteryVoltageV > 1.0 {
+                    batteryAmperageA = batteryFlowWatts / batteryVoltageV
+                }
+            } else {
+                batteryFlowWatts = smartBatteryFlowWatts
+            }
         } else {
             adapterInputWatts = 0.0
             adapterVoltageV = 0.0
             adapterCurrentA = 0.0
-        }
 
-        let systemLoadWatts: Double
-        if rawSysLoadMW > 0 && rawSysLoadMW < 260_000 {
-            systemLoadWatts = Double(rawSysLoadMW) / 1000.0
-        } else if externalConnected {
-            systemLoadWatts = max(0.0, adapterInputWatts - max(0.0, batteryFlowWatts))
-        } else {
-            systemLoadWatts = abs(batteryFlowWatts)
+            if let smcSys = smcSysWatts {
+                systemLoadWatts = smcSys
+                batteryFlowWatts = -smcSys
+                if batteryVoltageV > 1.0 {
+                    batteryAmperageA = batteryFlowWatts / batteryVoltageV
+                }
+            } else {
+                batteryFlowWatts = smartBatteryFlowWatts <= 0 ? smartBatteryFlowWatts : -abs(smartBatteryFlowWatts)
+                if rawSysLoadMW > 0 && rawSysLoadMW < 260_000 {
+                    systemLoadWatts = Double(rawSysLoadMW) / 1000.0
+                } else {
+                    systemLoadWatts = abs(batteryFlowWatts)
+                }
+            }
         }
 
         // 4) Kapasite ve döngü bilgileri (üst seviye + BatteryData + AppleSmartBatteryPack yedekli)

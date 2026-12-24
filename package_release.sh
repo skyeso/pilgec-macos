@@ -9,7 +9,7 @@ if [ ! -d "build/Pilgeç.app" ]; then
   ./build.sh
 fi
 
-VERSION="v1.0.2"
+VERSION="${GITHUB_REF_NAME:-v1.1.0}"
 ZIP_OUT="build/pilgec-${VERSION}.zip"
 DMG_OUT="build/pilgec-${VERSION}.dmg"
 STAGE="build/dmg_stage"

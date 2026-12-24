@@ -8,19 +8,23 @@ public final class PowerMonitor {
     private let settings: AppSettings
 
     private var timer: DispatchSourceTimer?
+    private var postAdapterChangeWorkItem: DispatchWorkItem?
     private var iopsRunLoopSource: Unmanaged<CFRunLoopSource>?
     private var notifyPort: IONotificationPortRef?
     private var interestNotification: io_object_t = IO_OBJECT_NULL
 
     private var isSleeping = false
     private var isInteractiveBoost = false
+    private var hasInitialSample = false
 
     public private(set) var latestSnapshot: BatterySnapshot
     public private(set) var history = PowerHistoryRingBuffer(capacity: 60)
+    public let sleepTracker: SleepDrainTracker
     public var onUpdate: ((BatterySnapshot) -> Void)?
 
-    public init(settings: AppSettings = .shared) {
+    public init(settings: AppSettings = .shared, sleepTracker: SleepDrainTracker = .shared) {
         self.settings = settings
+        self.sleepTracker = sleepTracker
         self.latestSnapshot = BatterySnapshot()
     }
 
@@ -65,11 +69,54 @@ public final class PowerMonitor {
         }
     }
 
-    public func sampleNow() {
+    public func recordSystemWillSleep() {
+        let snap = reader.readSnapshot()
+        latestSnapshot = snap
+        sleepTracker.recordWillSleep(snapshot: snap)
+        isSleeping = true
+        cancelTimer()
+    }
+
+    public func recordSystemDidWake() {
+        isSleeping = false
         let snap = reader.readSnapshot()
         latestSnapshot = snap
         history.append(snap.primaryActiveWatts)
+        sleepTracker.recordDidWake(snapshot: snap)
+        rebuildTimer()
         onUpdate?(snap)
+    }
+
+    public func sampleNow() {
+        let previousExternal = latestSnapshot.externalConnected
+        let hadPrevious = hasInitialSample
+
+        let snap = reader.readSnapshot()
+        latestSnapshot = snap
+        hasInitialSample = true
+        history.append(snap.primaryActiveWatts)
+        onUpdate?(snap)
+
+        if hadPrevious && snap.externalConnected != previousExternal {
+            schedulePostAdapterChangeRefresh()
+        }
+    }
+
+    /// Güç kaynağı (adaptör tak/çıkar) bildirimi geldiğinde anında örnekler ve USB-C PD anlaşması sonrası (~2 sn) tek seferlik tazeler.
+    private func handlePowerSourceEvent() {
+        sampleNow()
+        schedulePostAdapterChangeRefresh()
+    }
+
+    private func schedulePostAdapterChangeRefresh() {
+        postAdapterChangeWorkItem?.cancel()
+        guard !isSleeping else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isSleeping else { return }
+            self.sampleNow()
+        }
+        postAdapterChangeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
     private func rebuildTimer() {
@@ -77,10 +124,10 @@ public final class PowerMonitor {
         guard !isSleeping else { return }
 
         let intervalSeconds: Double = isInteractiveBoost
-            ? min(1.5, Double(settings.refreshInterval.rawValue))
+            ? min(1.0, Double(settings.refreshInterval.rawValue))
             : Double(settings.refreshInterval.rawValue)
 
-        let leewayMS = isInteractiveBoost ? 150 : max(400, Int(intervalSeconds * 250.0))
+        let leewayMS = isInteractiveBoost ? 100 : min(250, max(100, Int(intervalSeconds * 100.0)))
 
         let t = DispatchSource.makeTimerSource(flags: [], queue: .main)
         t.schedule(
@@ -96,6 +143,8 @@ public final class PowerMonitor {
     }
 
     private func cancelTimer() {
+        postAdapterChangeWorkItem?.cancel()
+        postAdapterChangeWorkItem = nil
         timer?.setEventHandler {}
         timer?.cancel()
         timer = nil
@@ -109,7 +158,7 @@ public final class PowerMonitor {
         if let src = IOPSNotificationCreateRunLoopSource({ context in
             guard let context = context else { return }
             let monitor = Unmanaged<PowerMonitor>.fromOpaque(context).takeUnretainedValue()
-            monitor.sampleNow()
+            monitor.handlePowerSourceEvent()
         }, selfPtr) {
             iopsRunLoopSource = src
             CFRunLoopAddSource(CFRunLoopGetMain(), src.takeUnretainedValue(), .commonModes)

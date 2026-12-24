@@ -23,9 +23,22 @@ private final class EphemeralHUDPanel: NSPanel {
 /// Kapandığında bellekten tamamen silinen (0 MB pencere/katman izi) saf AppKit + CoreGraphics durum paneli.
 public final class StatusPanelController {
     private static let panelWidth: CGFloat = 364
-    private static let panelHeight: CGFloat = 434
+    fileprivate static let topAppsCardMinY: CGFloat = 418
+    fileprivate static let topAppsRowStep: CGFloat = 21
+
+    fileprivate static func topAppsCardHeight(for itemCount: Int) -> CGFloat {
+        let visibleRows = max(1, min(5, itemCount))
+        return 35 + CGFloat(visibleRows) * topAppsRowStep
+    }
+
+    private static func panelHeight(for itemCount: Int) -> CGFloat {
+        return topAppsCardMinY + topAppsCardHeight(for: itemCount) + 46
+    }
 
     private let monitor: PowerMonitor
+    private let topAppsMonitor = TopAppsMonitor()
+    private var latestTopApps: [TopConsumerApp] = []
+    private var hasCompletedTopAppsSample = false
     private var panel: EphemeralHUDPanel?
     private weak var dashboardView: DashboardCanvasView?
     private weak var anchorStatusButton: NSStatusBarButton?
@@ -45,6 +58,16 @@ public final class StatusPanelController {
 
     public init(monitor: PowerMonitor) {
         self.monitor = monitor
+        self.topAppsMonitor.onUpdate = { [weak self] apps in
+            guard let self = self else { return }
+            self.latestTopApps = apps
+            self.hasCompletedTopAppsSample = true
+            guard self.isVisible, let view = self.dashboardView else { return }
+            view.hasCompletedTopAppsSample = true
+            view.topApps = apps
+            self.updatePanelHeightIfNeeded()
+            view.needsDisplay = true
+        }
     }
 
     deinit {
@@ -69,14 +92,21 @@ public final class StatusPanelController {
         self.anchorStatusButton = anchorButton
 
         if let existing = panel {
+            latestTopApps = []
+            hasCompletedTopAppsSample = false
+            updatePanelHeightIfNeeded(targetPanel: existing)
             positionPanel(existing, relativeTo: anchorButton)
             existing.makeKeyAndOrderFront(nil)
+            installEventMonitors()
+            monitor.setInteractivePanelVisible(true)
+            topAppsMonitor.start()
             refreshIfVisible()
             onVisibilityChanged?(true)
             return
         }
 
-        let rect = NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight)
+        let initialHeight = Self.panelHeight(for: 0)
+        let rect = NSRect(x: 0, y: 0, width: Self.panelWidth, height: initialHeight)
         let newPanel = EphemeralHUDPanel(
             contentRect: rect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -95,6 +125,7 @@ public final class StatusPanelController {
         newPanel.isMovable = false
         newPanel.hidesOnDeactivate = false
         newPanel.acceptsMouseMovedEvents = true
+        newPanel.allowsToolTipsWhenApplicationIsInactive = true
         newPanel.onEscape = { [weak self] in
             self?.close()
         }
@@ -119,9 +150,14 @@ public final class StatusPanelController {
             container = effect
         }
 
+        latestTopApps = []
+        hasCompletedTopAppsSample = false
         let canvas = DashboardCanvasView(frame: rect)
         canvas.snapshot = monitor.latestSnapshot
         canvas.historyValues = monitor.history.chronologicalValues
+        canvas.sleepRecord = monitor.sleepTracker.lastRecord
+        canvas.hasCompletedTopAppsSample = hasCompletedTopAppsSample
+        canvas.topApps = latestTopApps
         canvas.onCopyClicked = { [weak self] in
             self?.onCopyRequested?()
         }
@@ -148,10 +184,14 @@ public final class StatusPanelController {
         installEventMonitors()
 
         monitor.setInteractivePanelVisible(true)
+        topAppsMonitor.start()
         onVisibilityChanged?(true)
     }
 
     public func close(isAutoDismiss: Bool = false) {
+        topAppsMonitor.stop()
+        latestTopApps = []
+        hasCompletedTopAppsSample = false
         removeEventMonitors()
         guard let activePanel = panel else { return }
 
@@ -180,7 +220,22 @@ public final class StatusPanelController {
         guard isVisible, let view = dashboardView else { return }
         view.snapshot = monitor.latestSnapshot
         view.historyValues = monitor.history.chronologicalValues
+        view.sleepRecord = monitor.sleepTracker.lastRecord
+        view.hasCompletedTopAppsSample = hasCompletedTopAppsSample
+        view.topApps = latestTopApps
+        updatePanelHeightIfNeeded()
         view.needsDisplay = true
+    }
+
+    private func updatePanelHeightIfNeeded(targetPanel: NSPanel? = nil) {
+        guard let activePanel = targetPanel ?? panel else { return }
+        let desiredHeight = Self.panelHeight(for: latestTopApps.count)
+        guard abs(activePanel.frame.height - desiredHeight) > 0.5 else { return }
+        let newSize = NSSize(width: Self.panelWidth, height: desiredHeight)
+        activePanel.contentView?.frame = NSRect(origin: .zero, size: newSize)
+        dashboardView?.frame = NSRect(origin: .zero, size: newSize)
+        activePanel.setContentSize(newSize)
+        positionPanel(activePanel, relativeTo: anchorStatusButton)
     }
 
     private func positionPanel(_ targetPanel: NSPanel, relativeTo button: NSStatusBarButton?) {
@@ -201,7 +256,7 @@ public final class StatusPanelController {
 
         var x = round(buttonOnScreen.midX - size.width * 0.5)
         x = max(visible.minX + 8, min(x, visible.maxX - size.width - 8))
-        let y = buttonOnScreen.minY - size.height - 6
+        let y = max(visible.minY + 8, buttonOnScreen.minY - size.height - 6)
 
         targetPanel.setFrameOrigin(NSPoint(x: x, y: y))
     }
@@ -273,6 +328,16 @@ private final class DashboardCanvasView: NSView {
 
     var snapshot = BatterySnapshot()
     var historyValues: [Float] = []
+    var sleepRecord: SleepDrainRecord?
+    var hasCompletedTopAppsSample = false
+    var topApps: [TopConsumerApp] = [] {
+        didSet {
+            syncTopAppToolTips()
+        }
+    }
+    private var appIconCache: [String: NSImage] = [:]
+    private var toolTipRowByTag: [NSView.ToolTipTag: Int] = [:]
+    private var registeredToolTipRowCount: Int = 0
 
     var onCopyClicked: (() -> Void)?
     var onSettingsClicked: ((NSRect, NSView) -> Void)?
@@ -304,6 +369,43 @@ private final class DashboardCanvasView: NSView {
         )
         addTrackingArea(area)
         trackingAreaRef = area
+        syncTopAppToolTips(forceRebuild: true)
+    }
+
+    private func topAppRowRect(at index: Int) -> NSRect {
+        let pad: CGFloat = 14
+        let cardMinY: CGFloat = 418
+        let cardWidth = bounds.width - pad * 2
+        let rowStep: CGFloat = 21
+        let itemY = cardMinY + 31 + CGFloat(index) * rowStep
+        return NSRect(x: pad + 8, y: itemY - 2, width: cardWidth - 16, height: 20)
+    }
+
+    private func syncTopAppToolTips(forceRebuild: Bool = false) {
+        let targetCount = min(5, topApps.count)
+        guard forceRebuild || targetCount != registeredToolTipRowCount else {
+            return
+        }
+        removeAllToolTips()
+        toolTipRowByTag.removeAll(keepingCapacity: true)
+        registeredToolTipRowCount = targetCount
+        for idx in 0..<targetCount {
+            let tag = addToolTip(topAppRowRect(at: idx), owner: self, userData: nil)
+            toolTipRowByTag[tag] = idx
+        }
+    }
+
+    @objc(view:stringForToolTip:point:userData:)
+    func view(
+        _ view: NSView,
+        stringForToolTip tag: NSView.ToolTipTag,
+        point: NSPoint,
+        userData data: UnsafeMutableRawPointer?
+    ) -> String {
+        guard let idx = toolTipRowByTag[tag], idx >= 0, idx < topApps.count else {
+            return ""
+        }
+        return topApps[idx].toolTip
     }
 
     func flashCopiedState() {
@@ -479,8 +581,8 @@ private final class DashboardCanvasView: NSView {
         let sparkRect = NSRect(x: powerCard.minX + 10, y: dividerY + 20, width: powerCard.width - 20, height: 44)
         drawSparkline(in: sparkRect, values: historyValues, color: accentColor, ctx: ctx)
 
-        // 3) PİL SAĞLIĞI VE DONANIM KARTI (y: 244..388)
-        let infoCard = NSRect(x: pad, y: 244, width: w - pad * 2, height: 144)
+        // 3) PİL SAĞLIĞI VE DONANIM KARTI (y: 244..408)
+        let infoCard = NSRect(x: pad, y: 244, width: w - pad * 2, height: 164)
         drawCardBackground(infoCard)
 
         var rowY = infoCard.minY + 10
@@ -528,9 +630,33 @@ private final class DashboardCanvasView: NSView {
             adapterSummary = "Adaptör Takılı Değil"
         }
         drawInfoRow(y: rowY, leftX: infoCard.minX + 12, rightX: infoCard.maxX - 12, label: "Güç Kaynağı", value: adapterSummary)
+        rowY += rowStep
 
-        // 4) ALT ÇUBUK: Sağda Eylem Düğmeleri, Solda Pembe Mesaj (y: 400..422)
-        let footY: CGFloat = 400
+        let sleepText: String
+        let sleepColor: NSColor
+        if let rec = sleepRecord {
+            sleepText = rec.formattedSummary
+            if rec.chargedDuringSleep {
+                sleepColor = .systemTeal
+            } else {
+                let loss = rec.startPercentage - rec.endPercentage
+                if loss >= 5 { sleepColor = .systemOrange }
+                else if loss == 0 { sleepColor = .systemGreen }
+                else { sleepColor = Palette.primary }
+            }
+        } else {
+            sleepText = "Henüz kayıt yok"
+            sleepColor = Palette.tertiary
+        }
+        drawInfoRow(y: rowY, leftX: infoCard.minX + 12, rightX: infoCard.maxX - 12, label: "Son Uyku Kaçağı", value: sleepText, valueColor: sleepColor)
+
+        // 4) EN ÇOK TÜKETENLER KARTI (içerik satır sayısına göre dinamik yükseklik)
+        let appsCardH = StatusPanelController.topAppsCardHeight(for: topApps.count)
+        let appsCard = NSRect(x: pad, y: StatusPanelController.topAppsCardMinY, width: w - pad * 2, height: appsCardH)
+        drawTopAppsCard(in: appsCard, ctx: ctx)
+
+        // 5) ALT ÇUBUK: Sağda Eylem Düğmeleri, Solda Pembe Mesaj
+        let footY: CGFloat = appsCard.maxY + 12
         let btnH: CGFloat = 22
         let quitW: CGFloat = 42
         let setW: CGFloat = 56
@@ -698,7 +824,8 @@ private final class DashboardCanvasView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
             .foregroundColor: valueColor
         ]
-        let maxValWidth = max(80, rightX - leftX - 96)
+        let labelWidth = label.size(withAttributes: lblAttrs).width
+        let maxValWidth = max(80, rightX - leftX - labelWidth - 12)
         var displayVal = value
         if displayVal.size(withAttributes: valAttrs).width > maxValWidth {
             while displayVal.count > 6 && (displayVal + "…").size(withAttributes: valAttrs).width > maxValWidth {
@@ -708,6 +835,134 @@ private final class DashboardCanvasView: NSView {
         }
         let vSize = displayVal.size(withAttributes: valAttrs)
         displayVal.draw(at: NSPoint(x: rightX - vSize.width, y: y), withAttributes: valAttrs)
+    }
+
+    private func drawTopAppsCard(in card: NSRect, ctx: CGContext) {
+        drawCardBackground(card)
+
+        let leftX = card.minX + 12
+        let rightX = card.maxX - 12
+
+        let headerAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: Palette.secondary
+        ]
+        "En Çok Tüketenler".draw(at: NSPoint(x: leftX, y: card.minY + 7), withAttributes: headerAttrs)
+
+        let subHeaderAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
+            .foregroundColor: Palette.tertiary
+        ]
+        let colLabel = "ENERJİ ETKİSİ"
+        let colSize = colLabel.size(withAttributes: subHeaderAttrs)
+        colLabel.draw(at: NSPoint(x: rightX - colSize.width, y: card.minY + 8), withAttributes: subHeaderAttrs)
+
+        let divY = card.minY + 25
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.separatorColor.withAlphaComponent(0.40).cgColor)
+        ctx.setLineWidth(0.5)
+        ctx.move(to: CGPoint(x: leftX, y: divY))
+        ctx.addLine(to: CGPoint(x: rightX, y: divY))
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        guard !topApps.isEmpty else {
+            let emptyAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.0, weight: .regular),
+                .foregroundColor: Palette.tertiary
+            ]
+            let msg = hasCompletedTopAppsSample ? "Önemli ölçüde enerji kullanan uygulama yok" : "Ölçülüyor…"
+            let mSize = msg.size(withAttributes: emptyAttrs)
+            msg.draw(
+                at: NSPoint(x: card.midX - mSize.width * 0.5, y: divY + (card.maxY - divY - mSize.height) * 0.5),
+                withAttributes: emptyAttrs
+            )
+            return
+        }
+
+        let rowStep: CGFloat = 21
+        var itemY = card.minY + 31
+
+        for item in topApps.prefix(5) {
+            let icon = cachedAppIcon(for: item.iconPath)
+            let iconRect = NSRect(x: leftX, y: itemY, width: 16, height: 16)
+            icon.draw(
+                in: iconRect,
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0,
+                respectFlipped: true,
+                hints: [.interpolation: NSImageInterpolation.high]
+            )
+
+            let scoreStr = String(format: "%.1f", item.energyImpact)
+            let scoreColor: NSColor
+            if item.energyImpact >= 35.0 {
+                scoreColor = .systemOrange
+            } else if item.energyImpact >= 8.0 {
+                scoreColor = Palette.primary
+            } else {
+                scoreColor = Palette.secondary
+            }
+            let scoreAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .medium),
+                .foregroundColor: scoreColor
+            ]
+            let scoreSize = scoreStr.size(withAttributes: scoreAttrs)
+            let pctX = rightX - scoreSize.width
+            scoreStr.draw(
+                at: NSPoint(x: pctX, y: itemY + (16.0 - scoreSize.height) * 0.5),
+                withAttributes: scoreAttrs
+            )
+
+            let nameX = leftX + 22
+            let maxNameWidth = max(60, pctX - nameX - 10)
+            let nameAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                .foregroundColor: Palette.primary
+            ]
+            var displayName = item.name
+            if displayName.size(withAttributes: nameAttrs).width > maxNameWidth {
+                while displayName.count > 4 && (displayName + "…").size(withAttributes: nameAttrs).width > maxNameWidth {
+                    displayName.removeLast()
+                }
+                displayName += "…"
+            }
+            let nameSize = displayName.size(withAttributes: nameAttrs)
+            displayName.draw(
+                at: NSPoint(x: nameX, y: itemY + (16.0 - nameSize.height) * 0.5),
+                withAttributes: nameAttrs
+            )
+
+            itemY += rowStep
+        }
+    }
+
+    private func cachedAppIcon(for path: String) -> NSImage {
+        let cacheKey = path.isEmpty ? "__fallback__" : path
+        if let existing = appIconCache[cacheKey] {
+            return existing
+        }
+        let resolved: NSImage
+        if !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            let raw = NSWorkspace.shared.icon(forFile: path)
+            resolved = (raw.copy() as? NSImage) ?? Self.makeFallbackProcessIcon()
+        } else {
+            resolved = Self.makeFallbackProcessIcon()
+        }
+        resolved.size = NSSize(width: 16, height: 16)
+        appIconCache[cacheKey] = resolved
+        return resolved
+    }
+
+    private static func makeFallbackProcessIcon() -> NSImage {
+        if let sym = NSImage(systemSymbolName: "gearshape.fill", accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+                .applying(.init(paletteColors: [NSColor(calibratedWhite: 0.75, alpha: 1.0)]))
+            let img = sym.withSymbolConfiguration(cfg) ?? sym
+            return (img.copy() as? NSImage) ?? img
+        }
+        return NSImage(size: NSSize(width: 16, height: 16))
     }
 
     private func drawPillButton(rect: NSRect, title: String, isHovered: Bool, highlight: Bool) {

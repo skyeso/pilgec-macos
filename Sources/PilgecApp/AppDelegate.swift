@@ -4,10 +4,25 @@ import UserNotifications
 
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let showPanelNotification = Notification.Name("com.eso.pilgec.showPanel")
+    private static let menuBarFont = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
+    private static let menuBarSymbolConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+    private static let statusItemHorizontalPadding: CGFloat = 5.0
+    private static let iconToTitleSpacing: CGFloat = 2.0
 
-    private var statusItem: NSStatusItem!
-    private var monitor: PowerMonitor!
-    private var panelController: StatusPanelController!
+    private struct MenuBarAppearanceKey: Equatable {
+        let displayMode: MenuBarDisplayMode
+        let showIcon: Bool
+        let showDecimal: Bool
+        let iconWidth: CGFloat
+    }
+
+    private var statusItem: NSStatusItem?
+    private var monitor: PowerMonitor?
+    private var panelController: StatusPanelController?
+
+    // Yalnızca görünüm ayarı değiştiğinde yeniden hesaplanan sabit genişlik ve metin öznitelikleri
+    private var appliedAppearanceKey: MenuBarAppearanceKey?
+    private var cachedTextAttributes: [NSAttributedString.Key: Any] = [:]
 
     // Gereksiz NSStatusBarButton yeniden çizimlerini önleyen önbellek
     private var lastRenderedTitle: String?
@@ -23,10 +38,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
 
-        monitor = PowerMonitor(settings: .shared)
-        panelController = StatusPanelController(monitor: monitor)
+        let powerMonitor = PowerMonitor(settings: .shared)
+        monitor = powerMonitor
+        panelController = StatusPanelController(monitor: powerMonitor)
 
-        SettingsMenuHandler.shared.monitor = monitor
+        SettingsMenuHandler.shared.monitor = powerMonitor
         SettingsMenuHandler.shared.onCopyReport = { [weak self] in
             self?.copyCurrentReport()
         }
@@ -42,7 +58,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        monitor.start()
+        powerMonitor.start()
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -80,54 +96,119 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupStatusBarItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        guard let button = statusItem.button else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = item
+        guard let button = item.button else { return }
         button.target = self
         button.action = #selector(statusBarClicked(_:))
         button.sendAction(on: [.leftMouseDown, .rightMouseUp])
     }
 
     private func setupCallbacks() {
-        monitor.onUpdate = { [weak self] snapshot in
-            guard let self = self else { return }
-            self.updateStatusBar(with: snapshot)
-            self.evaluateThresholdAlerts(with: snapshot)
-            self.panelController.refreshIfVisible()
+        monitor?.onUpdate = { [weak self] snapshot in
+            let apply = {
+                guard let self = self else { return }
+                self.updateStatusBar(with: snapshot)
+                self.evaluateThresholdAlerts(with: snapshot)
+                self.panelController?.refreshIfVisible()
+            }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.async(execute: apply)
+            }
         }
 
         AppSettings.shared.onChange = { [weak self] in
             guard let self = self else { return }
-            self.lastRenderedTitle = nil
-            self.lastRenderedSymbol = nil
-            self.lastRenderedShowIcon = nil
-            self.monitor.reconfigure()
-            self.panelController.refreshIfVisible()
+            self.monitor?.reconfigure()
+            self.panelController?.refreshIfVisible()
         }
 
-        panelController.onVisibilityChanged = { [weak self] visible in
+        panelController?.onVisibilityChanged = { [weak self] visible in
             self?.statusItem?.button?.highlight(visible)
         }
 
-        panelController.onCopyRequested = { [weak self] in
+        panelController?.onCopyRequested = { [weak self] in
             self?.copyCurrentReport()
         }
     }
 
     private func setupSleepWakeObservers() {
         let ws = NSWorkspace.shared.notificationCenter
-        ws.addObserver(self, selector: #selector(handleSleep), name: NSWorkspace.willSleepNotification, object: nil)
-        ws.addObserver(self, selector: #selector(handleSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
-        ws.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.didWakeNotification, object: nil)
-        ws.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleSystemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleSystemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleScreenDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleScreenDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
     }
 
-    @objc private func handleSleep() {
+    @objc private func handleSystemWillSleep() {
+        panelController?.close()
+        monitor?.recordSystemWillSleep()
+    }
+
+    @objc private func handleSystemDidWake() {
+        monitor?.recordSystemDidWake()
+        panelController?.refreshIfVisible()
+    }
+
+    @objc private func handleScreenDidSleep() {
         panelController?.close()
         monitor?.setSleeping(true)
     }
 
-    @objc private func handleWake() {
+    @objc private func handleScreenDidWake() {
         monitor?.setSleeping(false)
+    }
+
+    private static func measureWidth(_ text: String) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: menuBarFont]).width
+    }
+
+    /// Sabit genişliği yalnızca aktif görünüm formatı ve görünür ikon durumuna göre sıkı biçimde hesaplar.
+    private func recalculateMenuBarLayoutIfNeeded(settings: AppSettings, activeIconWidth: CGFloat) {
+        let shouldShowIcon = settings.showMenuBarIcon || settings.displayMode == .iconOnly
+        let nextKey = MenuBarAppearanceKey(
+            displayMode: settings.displayMode,
+            showIcon: shouldShowIcon,
+            showDecimal: settings.showDecimalWatts,
+            iconWidth: shouldShowIcon ? activeIconWidth : 0
+        )
+        guard nextKey != appliedAppearanceKey else { return }
+        appliedAppearanceKey = nextKey
+        lastRenderedTitle = nil
+
+        guard nextKey.displayMode != .iconOnly else {
+            cachedTextAttributes = [:]
+            statusItem?.button?.attributedTitle = NSAttributedString(string: "")
+            statusItem?.button?.imagePosition = .imageOnly
+            statusItem?.length = NSStatusItem.squareLength
+            return
+        }
+
+        let widestSample = BatteryFormatter.widestMenuBarSample(
+            mode: nextKey.displayMode,
+            showDecimal: nextKey.showDecimal
+        )
+        let widestRenderedText = nextKey.showIcon ? (" " + widestSample) : widestSample
+        let maxTextWidth = ceil(Self.measureWidth(widestRenderedText))
+
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.alignment = .center
+
+        cachedTextAttributes = [
+            .font: Self.menuBarFont,
+            .baselineOffset: -0.3,
+            .paragraphStyle: paragraphStyle
+        ]
+
+        let iconBlockWidth: CGFloat = (nextKey.showIcon && nextKey.iconWidth > 0)
+            ? (nextKey.iconWidth + Self.iconToTitleSpacing)
+            : 0.0
+
+        statusItem?.button?.alignment = .center
+        statusItem?.button?.imagePosition = nextKey.showIcon ? .imageLeading : .noImage
+        statusItem?.length = ceil(maxTextWidth + iconBlockWidth + Self.statusItemHorizontalPadding)
     }
 
     private func updateStatusBar(with snapshot: BatterySnapshot) {
@@ -140,6 +221,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             showDecimal: settings.showDecimalWatts
         )
         let shouldShowIcon = settings.showMenuBarIcon || rawText.isEmpty
+        let formattedTitle = rawText.isEmpty ? "" : (shouldShowIcon ? (" " + rawText) : rawText)
         let symbol = shouldShowIcon ? snapshot.menuBarSymbolName : ""
 
         if shouldShowIcon != lastRenderedShowIcon || symbol != lastRenderedSymbol {
@@ -147,8 +229,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             lastRenderedSymbol = symbol
 
             if shouldShowIcon, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Pilgeç") {
-                let config = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-                let configured = img.withSymbolConfiguration(config) ?? img
+                let configured = img.withSymbolConfiguration(Self.menuBarSymbolConfig) ?? img
                 configured.isTemplate = true
                 button.image = configured
             } else {
@@ -156,31 +237,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let formattedTitle: String
-        if rawText.isEmpty {
-            formattedTitle = ""
-        } else if shouldShowIcon {
-            formattedTitle = " " + rawText
-        } else {
-            formattedTitle = rawText
-        }
+        let activeIconWidth = shouldShowIcon ? ceil(button.image?.size.width ?? 0) : 0
+        recalculateMenuBarLayoutIfNeeded(settings: settings, activeIconWidth: activeIconWidth)
 
         if formattedTitle != lastRenderedTitle {
             lastRenderedTitle = formattedTitle
 
-            if rawText.isEmpty {
+            if formattedTitle.isEmpty {
                 button.attributedTitle = NSAttributedString(string: "")
-                button.imagePosition = .imageOnly
-                statusItem.length = NSStatusItem.squareLength
             } else {
-                button.imagePosition = shouldShowIcon ? .imageLeading : .noImage
-                statusItem.length = NSStatusItem.variableLength
-                let font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: font,
-                    .baselineOffset: -0.3
-                ]
-                button.attributedTitle = NSAttributedString(string: formattedTitle, attributes: attrs)
+                button.attributedTitle = NSAttributedString(string: formattedTitle, attributes: cachedTextAttributes)
             }
         }
     }
@@ -247,7 +313,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func copyCurrentReport() {
-        let report = BatteryFormatter.clipboardSummary(for: monitor.latestSnapshot)
+        guard let monitor = monitor else { return }
+        let report = BatteryFormatter.clipboardSummary(
+            for: monitor.latestSnapshot,
+            sleepSummary: monitor.sleepTracker.displaySummary
+        )
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(report, forType: .string)
@@ -255,20 +325,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func statusBarClicked(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else {
-            panelController.toggleFromStatusBar(anchorButton: sender)
+            panelController?.toggleFromStatusBar(anchorButton: sender)
             return
         }
 
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
-            if panelController.isVisible {
-                panelController.close()
+            if panelController?.isVisible == true {
+                panelController?.close()
             }
             let menu = SettingsMenuHandler.shared.buildMenu()
-            statusItem.menu = menu
+            statusItem?.menu = menu
             sender.performClick(nil)
-            statusItem.menu = nil
+            statusItem?.menu = nil
         } else {
-            panelController.toggleFromStatusBar(anchorButton: sender)
+            panelController?.toggleFromStatusBar(anchorButton: sender)
         }
     }
 }

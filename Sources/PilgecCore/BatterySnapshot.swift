@@ -142,8 +142,10 @@ public struct BatterySnapshot: Equatable, Sendable {
             }
             return max(0, systemLoadWatts + max(0, batteryFlowWatts))
         } else {
-            let discharge = abs(batteryFlowWatts)
-            return discharge > 0.05 ? discharge : max(0, systemLoadWatts)
+            if systemLoadWatts > 0.05 {
+                return systemLoadWatts
+            }
+            return abs(batteryFlowWatts)
         }
     }
 
@@ -292,7 +294,32 @@ public enum BatteryFormatter {
         }
     }
 
-    public static func clipboardSummary(for snap: BatterySnapshot) -> String {
+    /// Menü çubuğunda aktif görünüm formatı için olası en geniş örnek metni döndürür.
+    public static func widestMenuBarSample(mode: MenuBarDisplayMode, showDecimal: Bool) -> String {
+        let maxUnsignedWatt = showDecimal ? "99.9W" : "99W"
+        let maxSignedWatt = showDecimal ? "+99.9W" : "+99W"
+
+        switch mode {
+        case .iconOnly:
+            return ""
+        case .wattOnly:
+            return maxUnsignedWatt
+        case .signedBatteryWatt:
+            return maxSignedWatt
+        case .wattAndPercent:
+            return "\(maxUnsignedWatt) · %100"
+        case .percentAndWatt:
+            return "%100 · \(maxUnsignedWatt)"
+        case .wattAndTime:
+            return "\(maxUnsignedWatt) · 19s 59d"
+        case .percentAndTime:
+            return "%100 · 19s 59d"
+        case .percentOnly:
+            return "%100"
+        }
+    }
+
+    public static func clipboardSummary(for snap: BatterySnapshot, sleepSummary: String? = nil) -> String {
         var lines: [String] = []
         lines.append("Pilgeç — Anlık MacBook Güç Raporu")
         lines.append("Durum: %\(snap.percentage) (\(snap.flowState.statusTitle)) — \(longDuration(minutes: snap.minutesRemaining, flowState: snap.flowState))")
@@ -308,6 +335,9 @@ public enum BatteryFormatter {
         if let adapter = snap.adapterName {
             let rated = snap.adapterRatedWatts.map { " (\($0)W)" } ?? ""
             lines.append("Adaptör: \(adapter)\(rated)")
+        }
+        if let sleepSummary = sleepSummary, !sleepSummary.isEmpty {
+            lines.append("Son Uyku Kaçağı: \(sleepSummary)")
         }
         return lines.joined(separator: "\n")
     }
