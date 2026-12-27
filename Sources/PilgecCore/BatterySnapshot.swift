@@ -307,15 +307,15 @@ public enum BatteryFormatter {
         case .signedBatteryWatt:
             return maxSignedWatt
         case .wattAndPercent:
-            return "\(maxUnsignedWatt) · %100"
+            return "\(maxUnsignedWatt) · %99"
         case .percentAndWatt:
-            return "%100 · \(maxUnsignedWatt)"
+            return "%99 · \(maxUnsignedWatt)"
         case .wattAndTime:
             return "\(maxUnsignedWatt) · 19s 59d"
         case .percentAndTime:
-            return "%100 · 19s 59d"
+            return "%99 · 19s 59d"
         case .percentOnly:
-            return "%100"
+            return "%99"
         }
     }
     public static func clipboardSummary(for snap: BatterySnapshot, sleepSummary: String? = nil) -> String {

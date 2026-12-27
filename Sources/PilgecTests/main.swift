@@ -47,6 +47,10 @@ assertTrue(
     "Watt + Yüzde metni '67.7W · %37' olmalıydı"
 )
 assertTrue(
+    BatteryFormatter.watts(12.4, showDecimal: true) == "12.4W",
+    "10W üzerindeki ondalıklı watt metni '12.4W' olmalıydı"
+)
+assertTrue(
     BatteryFormatter.menuBarText(for: chargingSnap, mode: .percentAndWatt, showDecimal: false) == "%37 · 68W",
     "Yüzde + Watt metni '%37 · 68W' olmalıydı"
 )
@@ -64,8 +68,8 @@ assertTrue(
 )
 assertTrue(
     BatteryFormatter.widestMenuBarSample(mode: .wattOnly, showDecimal: true) == "99.9W" &&
-    BatteryFormatter.widestMenuBarSample(mode: .wattAndPercent, showDecimal: true) == "99.9W · %100" &&
-    BatteryFormatter.widestMenuBarSample(mode: .wattAndPercent, showDecimal: false) == "99W · %100",
+    BatteryFormatter.widestMenuBarSample(mode: .wattAndPercent, showDecimal: true) == "99.9W · %99" &&
+    BatteryFormatter.widestMenuBarSample(mode: .wattAndPercent, showDecimal: false) == "99W · %99",
     "Menü çubuğu sabit genişlik örnek metinleri doğru üretilmeli"
 )
 

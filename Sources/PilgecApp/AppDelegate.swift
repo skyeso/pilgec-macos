@@ -6,7 +6,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let showPanelNotification = Notification.Name("com.eso.pilgec.showPanel")
     private static let menuBarFont = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
     private static let menuBarSymbolConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-    private static let statusItemHorizontalPadding: CGFloat = 5.0
+    private static let statusItemHorizontalPadding: CGFloat = 0.0
     private static let iconToTitleSpacing: CGFloat = 2.0
 
     private struct MenuBarAppearanceKey: Equatable {
@@ -23,6 +23,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     // Yalnızca görünüm ayarı değiştiğinde yeniden hesaplanan sabit genişlik ve metin öznitelikleri
     private var appliedAppearanceKey: MenuBarAppearanceKey?
     private var cachedTextAttributes: [NSAttributedString.Key: Any] = [:]
+    private var baseStatusItemLength: CGFloat = NSStatusItem.squareLength
 
     // Gereksiz NSStatusBarButton yeniden çizimlerini önleyen önbellek
     private var lastRenderedTitle: String?
@@ -184,7 +185,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             cachedTextAttributes = [:]
             statusItem?.button?.attributedTitle = NSAttributedString(string: "")
             statusItem?.button?.imagePosition = .imageOnly
-            statusItem?.length = NSStatusItem.squareLength
+            baseStatusItemLength = NSStatusItem.squareLength
+            statusItem?.length = baseStatusItemLength
             return
         }
 
@@ -210,7 +212,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         statusItem?.button?.alignment = .center
         statusItem?.button?.imagePosition = nextKey.showIcon ? .imageLeading : .noImage
-        statusItem?.length = ceil(maxTextWidth + iconBlockWidth + Self.statusItemHorizontalPadding)
+        baseStatusItemLength = ceil(maxTextWidth + iconBlockWidth + Self.statusItemHorizontalPadding)
+        statusItem?.length = baseStatusItemLength
     }
 
     private func updateStatusBar(with snapshot: BatterySnapshot) {
@@ -241,6 +244,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let activeIconWidth = shouldShowIcon ? ceil(button.image?.size.width ?? 0) : 0
         recalculateMenuBarLayoutIfNeeded(settings: settings, activeIconWidth: activeIconWidth)
+        let actualTextWidth = Self.measureWidth(formattedTitle)
+        let iconBlockWidth: CGFloat = (shouldShowIcon && !formattedTitle.isEmpty && activeIconWidth > 0)
+            ? (activeIconWidth + Self.iconToTitleSpacing)
+            : 0.0
+        statusItem?.length = max(baseStatusItemLength, ceil(actualTextWidth + iconBlockWidth))
 
         if formattedTitle != lastRenderedTitle {
             lastRenderedTitle = formattedTitle
