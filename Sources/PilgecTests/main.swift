@@ -85,6 +85,83 @@ assertTrue(
     "Ertesi gün bitiş tahmini '(Yarın 10:39)' içermeliydi"
 )
 
+// 3a) Aktif şarj sınırı kalan süre tahminleri
+let limitedChargingSnap = BatterySnapshot(
+    percentage: 60,
+    externalConnected: true,
+    isCharging: true,
+    batteryFlowWatts: 60,
+    batteryVoltageV: 12,
+    currentCapacityMAH: 3600,
+    maxCapacityMAH: 6000,
+    minutesRemaining: 100
+)
+assertTrue(
+    BatteryFormatter.chargingStatusLine(for: limitedChargingSnap, activeChargeLimit: 85, now: refDate)
+        == "Şarj Oluyor · %85'e 18 dk (~19:16)",
+    "%60'tan %85 şarj sınırı pilin mevcut gücüyle hesaplanmalı"
+)
+
+let lowCurrentChargingSnap = BatterySnapshot(
+    percentage: 60,
+    externalConnected: true,
+    isCharging: true,
+    batteryFlowWatts: 0.2,
+    batteryVoltageV: 12,
+    batteryAmperageA: 0.01,
+    currentCapacityMAH: 3600,
+    maxCapacityMAH: 6000,
+    minutesRemaining: 100
+)
+assertTrue(
+    BatteryFormatter.chargingStatusLine(for: lowCurrentChargingSnap, activeChargeLimit: 85, now: refDate)
+        == "Şarj Oluyor · %85'e 1 sa 3 dk (~20:01)",
+    "Düşük şarj gücünde tam dolum süresi kalan yüzdeye göre ölçeklenmeli"
+)
+
+let atChargeLimitSnap = BatterySnapshot(
+    percentage: 90,
+    externalConnected: true,
+    isCharging: true,
+    batteryFlowWatts: 2.9,
+    currentCapacityMAH: 5618,
+    maxCapacityMAH: 6312,
+    minutesRemaining: 850
+)
+assertTrue(
+    atChargeLimitSnap.flowState(activeChargeLimit: 90) == .pluggedInNotCharging &&
+    BatteryFormatter.displayedMinutesRemaining(for: atChargeLimitSnap, activeChargeLimit: 90) == nil &&
+    BatteryFormatter.chargingStatusLine(for: atChargeLimitSnap, activeChargeLimit: 90, now: refDate)
+        == "Prize Takılı · Şarj Beklemede · Harici güçte",
+    "Görünen yüzde sınırdayken pozitif akım bekleme durumunu veya kalan süreyi değiştirmemeli"
+)
+
+let belowChargeLimitSnap = BatterySnapshot(
+    percentage: 84,
+    externalConnected: true,
+    isCharging: true,
+    batteryFlowWatts: 2.9,
+    batteryVoltageV: 12,
+    currentCapacityMAH: 5302,
+    maxCapacityMAH: 6312,
+    minutesRemaining: 850
+)
+assertTrue(
+    belowChargeLimitSnap.flowState(activeChargeLimit: 90) == .charging &&
+    BatteryFormatter.displayedMinutesRemaining(for: belowChargeLimitSnap, activeChargeLimit: 90) == 95 &&
+    BatteryFormatter.chargingStatusLine(for: belowChargeLimitSnap, activeChargeLimit: 90, now: refDate)
+        == "Şarj Oluyor · %90'e 1 sa 35 dk (~20:33)",
+    "Görünen yüzde sınırın altındayken süre hedef sınıra göre hesaplanmalı"
+)
+
+assertTrue(
+    BatteryFormatter.chargingStatusLine(for: limitedChargingSnap, activeChargeLimit: nil, now: refDate)
+        == "Şarj Oluyor · Dolmasına 1 sa 40 dk (~20:38)" &&
+    BatteryFormatter.chargingStatusLine(for: limitedChargingSnap, activeChargeLimit: 100, now: refDate)
+        == "Şarj Oluyor · Dolmasına 1 sa 40 dk (~20:38)",
+    "Şarj sınırı yokken veya %100 iken mevcut tam dolum tahmini korunmalı"
+)
+
 // 4) İkon aç/kapat güvenlik testi
 let tempSuite = UserDefaults(suiteName: "com.eso.pilgec.tests")!
 tempSuite.removePersistentDomain(forName: "com.eso.pilgec.tests")

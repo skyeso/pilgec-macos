@@ -107,7 +107,6 @@ public final class StatusPanelController {
     private var isShowingSubmenu = false
 
     public var onVisibilityChanged: ((Bool) -> Void)?
-    public var onCopyRequested: (() -> Void)?
 
     public var isVisible: Bool {
         panel?.isVisible ?? false
@@ -232,9 +231,6 @@ public final class StatusPanelController {
         canvas.sleepRecord = monitor.sleepTracker.lastRecord
         canvas.hasCompletedTopAppsSample = hasCompletedTopAppsSample
         canvas.topApps = latestTopApps
-        canvas.onCopyClicked = { [weak self] in
-            self?.onCopyRequested?()
-        }
         canvas.onSettingsClicked = { [weak self] anchorRect, hostView in
             guard let self = self else { return }
             self.isShowingSubmenu = true
@@ -371,11 +367,6 @@ public final class StatusPanelController {
                 self?.close()
                 return nil
             }
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "c" {
-                self?.onCopyRequested?()
-                self?.dashboardView?.flashCopiedState()
-                return nil
-            }
             return event
         }
     }
@@ -419,20 +410,17 @@ private final class DashboardCanvasView: NSView {
     private var toolTipRowByTag: [NSView.ToolTipTag: Int] = [:]
     private var registeredToolTipRowCount: Int = 0
 
-    var onCopyClicked: (() -> Void)?
     var onSettingsClicked: ((NSRect, NSView) -> Void)?
     var onQuitClicked: (() -> Void)?
 
     private enum ActionButtonID {
-        case limit, copy, settings, quit
+        case limit, settings, quit
     }
 
     private var limitRow: NSRect = .zero
-    private var copyButtonRect: NSRect = .zero
     private var settingsButtonRect: NSRect = .zero
     private var quitButtonRect: NSRect = .zero
     private var hoveredButton: ActionButtonID?
-    private var copiedFlash = false
     private var trackingAreaRef: NSTrackingArea?
 
     override func updateTrackingAreas() {
@@ -485,20 +473,10 @@ private final class DashboardCanvasView: NSView {
         return topApps[idx].toolTip
     }
 
-    func flashCopiedState() {
-        copiedFlash = true
-        needsDisplay = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            self?.copiedFlash = false
-            self?.needsDisplay = true
-        }
-    }
-
     override func mouseMoved(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let next: ActionButtonID?
         if limitRow.contains(pt) { next = .limit }
-        else if copyButtonRect.contains(pt) { next = .copy }
         else if settingsButtonRect.contains(pt) { next = .settings }
         else if quitButtonRect.contains(pt) { next = .quit }
         else { next = nil }
@@ -522,9 +500,6 @@ private final class DashboardCanvasView: NSView {
             if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
                 NSWorkspace.shared.open(url)
             }
-        } else if copyButtonRect.contains(pt) {
-            onCopyClicked?()
-            flashCopiedState()
         } else if settingsButtonRect.contains(pt) {
             onSettingsClicked?(settingsButtonRect, self)
         } else if quitButtonRect.contains(pt) {
@@ -553,12 +528,14 @@ private final class DashboardCanvasView: NSView {
             withAttributes: [.font: pctFont, .foregroundColor: Palette.primary]
         )
 
+        let activeChargeLimit = chargeLimit
+        let flowState = snapshot.flowState(activeChargeLimit: activeChargeLimit)
         let heroWattStr = BatteryFormatter.wattsSpaced(snapshot.primaryActiveWatts, signed: false)
         let heroSubLabel = snapshot.externalConnected ? "Adaptörden Çekilen" : "Anlık Pil Tüketimi"
         let heroFont = NSFont.monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
-        let accentColor = accentColorForState(snapshot.flowState, pct: snapshot.percentage)
+        let accentColor = accentColorForState(flowState, pct: snapshot.percentage)
 
-        let limit = chargeLimit.flatMap { $0 < 100 ? $0 : nil }
+        let limit = activeChargeLimit.flatMap { $0 < 100 ? $0 : nil }
         if let target = limit {
             let label = "Sınır %\(target)"
             let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
@@ -584,8 +561,7 @@ private final class DashboardCanvasView: NSView {
             withAttributes: [.font: subFont, .foregroundColor: Palette.secondary]
         )
 
-        let durationStr = BatteryFormatter.longDuration(minutes: snapshot.minutesRemaining, flowState: snapshot.flowState)
-        let statusLine = "\(snapshot.flowState.statusTitle) · \(durationStr)"
+        let statusLine = BatteryFormatter.chargingStatusLine(for: snapshot, activeChargeLimit: activeChargeLimit)
         let maxStatusWidth = w - pad * 2
         var statusFontSize: CGFloat = 11.5
         var statusAttrs: [NSAttributedString.Key: Any] = [
@@ -753,16 +729,14 @@ private final class DashboardCanvasView: NSView {
         let btnH = Graphite.action
         let quitW: CGFloat = 42
         let setW: CGFloat = 56
-        let copyW: CGFloat = copiedFlash ? 64 : 52
         let gap: CGFloat = 5
 
         quitButtonRect = NSRect(x: w - pad - quitW, y: footY, width: quitW, height: btnH)
         settingsButtonRect = NSRect(x: quitButtonRect.minX - gap - setW, y: footY, width: setW, height: btnH)
-        copyButtonRect = NSRect(x: settingsButtonRect.minX - gap - copyW, y: footY, width: copyW, height: btnH)
 
         let loveText = "Ensar Sudeyi çok seviyor."
         let pinkColor = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.64, alpha: 1.0)
-        let maxTextWidth = max(80, copyButtonRect.minX - pad - 10)
+        let maxTextWidth = max(80, settingsButtonRect.minX - pad - 10)
         var fontSize: CGFloat = 11.5
         var loveAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
@@ -778,7 +752,6 @@ private final class DashboardCanvasView: NSView {
             withAttributes: loveAttrs
         )
 
-        drawPillButton(rect: copyButtonRect, title: copiedFlash ? "Kopyalandı" : "Kopyala", isHovered: hoveredButton == .copy, highlight: copiedFlash)
         drawPillButton(rect: settingsButtonRect, title: "Ayarlar ▾", isHovered: hoveredButton == .settings, highlight: false)
         drawPillButton(rect: quitButtonRect, title: "Çıkış", isHovered: hoveredButton == .quit, highlight: false)
     }

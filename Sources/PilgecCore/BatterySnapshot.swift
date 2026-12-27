@@ -134,6 +134,17 @@ public struct BatterySnapshot: Equatable, Sendable {
         return .discharging
     }
 
+    public func flowState(activeChargeLimit: Int?) -> PowerFlowState {
+        guard externalConnected,
+              let activeChargeLimit,
+              activeChargeLimit > 0,
+              activeChargeLimit < 100,
+              percentage >= activeChargeLimit else {
+            return flowState
+        }
+        return .pluggedInNotCharging
+    }
+
     /// Akıllı ana Watt değeri: Adaptördeyken prizden çekilen toplam anlık güç, pildeyken pilden çekilen anlık güç.
     public var primaryActiveWatts: Double {
         if externalConnected {
@@ -233,11 +244,97 @@ public enum BatteryFormatter {
             case .discharging: return "Süre hesaplanıyor…"
             }
         }
-        let h = m / 60
-        let rem = m % 60
+
+        let durationAndETA = durationAndETA(minutes: m, now: now)
+        return flowState == .charging
+            ? "Dolmasına \(durationAndETA)"
+            : "Kalan ~\(durationAndETA)"
+    }
+
+    public static func chargingStatusLine(
+        for snapshot: BatterySnapshot,
+        activeChargeLimit: Int?,
+        now: Date = Date()
+    ) -> String {
+        let flowState = snapshot.flowState(activeChargeLimit: activeChargeLimit)
+        let minutesRemaining = displayedMinutesRemaining(for: snapshot, activeChargeLimit: activeChargeLimit)
+
+        if snapshot.externalConnected,
+           let activeChargeLimit,
+           activeChargeLimit > 0,
+           activeChargeLimit < 100,
+           flowState == .charging {
+            guard let minutesRemaining else {
+                return "\(flowState.statusTitle) · %\(activeChargeLimit)'e süre hesaplanıyor…"
+            }
+            let duration = durationAndETA(minutes: minutesRemaining, now: now)
+            return "\(flowState.statusTitle) · %\(activeChargeLimit)'e \(duration)"
+        }
+
+        return "\(flowState.statusTitle) · \(longDuration(minutes: minutesRemaining, flowState: flowState, now: now))"
+    }
+
+    public static func displayedMinutesRemaining(
+        for snapshot: BatterySnapshot,
+        activeChargeLimit: Int?
+    ) -> Int? {
+        guard snapshot.externalConnected,
+              let activeChargeLimit,
+              activeChargeLimit > 0,
+              activeChargeLimit < 100 else {
+            return snapshot.minutesRemaining
+        }
+
+        guard snapshot.percentage < activeChargeLimit,
+              snapshot.flowState(activeChargeLimit: activeChargeLimit) == .charging else {
+            return nil
+        }
+        return minutesToChargeLimit(for: snapshot, chargeLimit: activeChargeLimit)
+    }
+
+    private static func minutesToChargeLimit(for snapshot: BatterySnapshot, chargeLimit: Int) -> Int? {
+        let remainingCapacityMAH: Double
+        if snapshot.maxCapacityMAH > 0 {
+            let targetCapacityMAH = Double(snapshot.maxCapacityMAH) * (Double(chargeLimit) / 100.0)
+            remainingCapacityMAH = targetCapacityMAH - Double(snapshot.currentCapacityMAH)
+        } else {
+            remainingCapacityMAH = 0
+        }
+
+        let voltage = snapshot.batteryVoltageV > 0.5 ? snapshot.batteryVoltageV : 11.4
+        let power = snapshot.batteryFlowWatts > 0.5
+            ? snapshot.batteryFlowWatts
+            : (snapshot.batteryAmperageA > 0.05 && snapshot.batteryVoltageV > 0.5
+                ? snapshot.batteryAmperageA * snapshot.batteryVoltageV
+                : 0)
+
+        if remainingCapacityMAH > 0, power > 0.5 {
+            let remainingEnergyWh = remainingCapacityMAH * voltage / 1000.0
+            let minutes = remainingEnergyWh / power * 60.0
+            if minutes.isFinite, minutes > 0, minutes < 6000 {
+                return Int(ceil(minutes))
+            }
+        }
+
+        guard let fullMinutes = snapshot.minutesRemaining,
+              fullMinutes > 0,
+              fullMinutes < 6000,
+              snapshot.percentage < 100 else {
+            return nil
+        }
+        let remainingPercent = Double(chargeLimit - snapshot.percentage)
+        let fullRemainingPercent = Double(100 - snapshot.percentage)
+        let minutes = Double(fullMinutes) * remainingPercent / fullRemainingPercent
+        guard minutes.isFinite, minutes > 0, minutes < 6000 else { return nil }
+        return Int(ceil(minutes))
+    }
+
+    private static func durationAndETA(minutes: Int, now: Date) -> String {
+        let h = minutes / 60
+        let rem = minutes % 60
         let timeText = h > 0 ? "\(h) sa \(rem) dk" : "\(rem) dk"
 
-        let targetDate = now.addingTimeInterval(TimeInterval(m * 60))
+        let targetDate = now.addingTimeInterval(TimeInterval(minutes * 60))
         var cal = Calendar(identifier: .gregorian)
         cal.locale = Locale(identifier: "tr_TR")
         cal.timeZone = .current
@@ -259,9 +356,7 @@ public enum BatteryFormatter {
             etaText = "(+\(dayDiff) gün \(clockText))"
         }
 
-        return flowState == .charging
-            ? "Dolmasına \(timeText) \(etaText)"
-            : "Kalan ~\(timeText) \(etaText)"
+        return "\(timeText) \(etaText)"
     }
 
     public static func menuBarText(for snap: BatterySnapshot, mode: MenuBarDisplayMode, showDecimal: Bool) -> String {
@@ -317,28 +412,6 @@ public enum BatteryFormatter {
         case .percentOnly:
             return "%99"
         }
-    }
-    public static func clipboardSummary(for snap: BatterySnapshot, sleepSummary: String? = nil) -> String {
-        var lines: [String] = []
-        lines.append("Pilgeç — Anlık MacBook Güç Raporu")
-        lines.append("Durum: %\(snap.percentage) (\(snap.flowState.statusTitle)) — \(longDuration(minutes: snap.minutesRemaining, flowState: snap.flowState))")
-        if snap.externalConnected {
-            lines.append(String(format: "Adaptör Girişi: %.2f W (%.2f V · %.2f A)", snap.adapterInputWatts, snap.adapterVoltageV, snap.adapterCurrentA))
-        }
-        lines.append(String(format: "Pil Akışı: %@ (%.2f V · %+.2f A)", wattsSpaced(snap.batteryFlowWatts, signed: true), snap.batteryVoltageV, snap.batteryAmperageA))
-        lines.append(String(format: "Sistem Tüketimi: %.2f W", snap.systemLoadWatts))
-        lines.append(String(format: "Pil Sağlığı: %%%.1f (%d / %d mAh · Döngü: %d)", snap.healthPercent, snap.maxCapacityMAH, snap.designCapacityMAH, snap.cycleCount))
-        if let temp = snap.temperatureC {
-            lines.append(String(format: "Pil Sıcaklığı: %.1f °C", temp))
-        }
-        if let adapter = snap.adapterName {
-            let rated = snap.adapterRatedWatts.map { " (\($0)W)" } ?? ""
-            lines.append("Adaptör: \(adapter)\(rated)")
-        }
-        if let sleepSummary = sleepSummary, !sleepSummary.isEmpty {
-            lines.append("Son Uyku Kaçağı: \(sleepSummary)")
-        }
-        return lines.joined(separator: "\n")
     }
 }
 

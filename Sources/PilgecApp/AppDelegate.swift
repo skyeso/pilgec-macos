@@ -44,9 +44,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController = StatusPanelController(monitor: powerMonitor)
 
         SettingsMenuHandler.shared.monitor = powerMonitor
-        SettingsMenuHandler.shared.onCopyReport = { [weak self] in
-            self?.copyCurrentReport()
-        }
 
         setupStatusBarItem()
         setupCallbacks()
@@ -88,10 +85,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(appItem)
 
         let appMenu = NSMenu()
-        let copyItem = NSMenuItem(title: "Güç Raporunu Kopyala", action: #selector(copyCurrentReport), keyEquivalent: "c")
-        copyItem.target = self
-        appMenu.addItem(copyItem)
-        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Pilgeç'ten Çık", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
@@ -130,10 +123,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         panelController?.onVisibilityChanged = { [weak self] visible in
             self?.statusItem?.button?.highlight(visible)
-        }
-
-        panelController?.onCopyRequested = { [weak self] in
-            self?.copyCurrentReport()
         }
     }
 
@@ -320,17 +309,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
             center.add(req)
         }
-    }
-
-    @objc private func copyCurrentReport() {
-        guard let monitor = monitor else { return }
-        let report = BatteryFormatter.clipboardSummary(
-            for: monitor.latestSnapshot,
-            sleepSummary: monitor.sleepTracker.displaySummary
-        )
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(report, forType: .string)
     }
 
     @objc private func statusBarClicked(_ sender: NSStatusBarButton) {

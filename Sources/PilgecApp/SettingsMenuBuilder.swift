@@ -5,7 +5,6 @@ public final class SettingsMenuHandler: NSObject {
     public static let shared = SettingsMenuHandler()
 
     public weak var monitor: PowerMonitor?
-    public var onCopyReport: (() -> Void)?
 
     public func buildMenu() -> NSMenu {
         let menu = NSMenu(title: "Pilgeç Ayarları")
@@ -100,12 +99,6 @@ public final class SettingsMenuHandler: NSObject {
         refreshNowItem.target = self
         menu.addItem(refreshNowItem)
 
-        let copyItem = NSMenuItem(title: "Güç Raporunu Kopyala", action: #selector(copyReport), keyEquivalent: "c")
-        copyItem.target = self
-        menu.addItem(copyItem)
-
-        menu.addItem(.separator())
-
         let quitItem = NSMenuItem(title: "Pilgeç'ten Çık", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
@@ -149,9 +142,5 @@ public final class SettingsMenuHandler: NSObject {
 
     @objc private func refreshNow() {
         monitor?.sampleNow()
-    }
-
-    @objc private func copyReport() {
-        onCopyReport?()
     }
 }
