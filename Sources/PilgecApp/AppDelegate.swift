@@ -4,31 +4,13 @@ import UserNotifications
 
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let showPanelNotification = Notification.Name("com.eso.pilgec.showPanel")
-    private static let menuBarFont = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
-    private static let menuBarSymbolConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-    private static let statusItemHorizontalPadding: CGFloat = 0.0
-    private static let iconToTitleSpacing: CGFloat = 2.0
-
-    private struct MenuBarAppearanceKey: Equatable {
-        let displayMode: MenuBarDisplayMode
-        let showIcon: Bool
-        let showDecimal: Bool
-        let iconWidth: CGFloat
-    }
 
     private var statusItem: NSStatusItem?
     private var monitor: PowerMonitor?
     private var panelController: StatusPanelController?
 
-    // Yalnızca görünüm ayarı değiştiğinde yeniden hesaplanan sabit genişlik ve metin öznitelikleri
-    private var appliedAppearanceKey: MenuBarAppearanceKey?
-    private var cachedTextAttributes: [NSAttributedString.Key: Any] = [:]
-    private var baseStatusItemLength: CGFloat = NSStatusItem.squareLength
-
-    // Gereksiz NSStatusBarButton yeniden çizimlerini önleyen önbellek
-    private var lastRenderedTitle: String?
-    private var lastRenderedSymbol: String?
-    private var lastRenderedShowIcon: Bool?
+    private var menuBarContent: MenuBarContent?
+    private var appearanceObservation: NSKeyValueObservation?
 
     // Bildirim eşik takibi
     private var notified80InCurrentChargeCycle = false
@@ -95,9 +77,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = item
         guard let button = item.button else { return }
+        button.title = ""
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleNone
         button.target = self
         button.action = #selector(statusBarClicked(_:))
         button.sendAction(on: [.leftMouseDown, .rightMouseUp])
+
+        appearanceObservation = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.drawMenuBarContent() }
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(statusBarBackingChanged(_:)),
+            name: NSWindow.didChangeBackingPropertiesNotification, object: nil
+        )
     }
 
     private func setupCallbacks() {
@@ -153,101 +146,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor?.setSleeping(false)
     }
 
-    private static func measureWidth(_ text: String) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: menuBarFont]).width
-    }
-
-    /// Sabit genişliği yalnızca aktif görünüm formatı ve görünür ikon durumuna göre sıkı biçimde hesaplar.
-    private func recalculateMenuBarLayoutIfNeeded(settings: AppSettings, activeIconWidth: CGFloat) {
-        let shouldShowIcon = settings.showMenuBarIcon || settings.displayMode == .iconOnly
-        let nextKey = MenuBarAppearanceKey(
-            displayMode: settings.displayMode,
-            showIcon: shouldShowIcon,
-            showDecimal: settings.showDecimalWatts,
-            iconWidth: shouldShowIcon ? activeIconWidth : 0
-        )
-        guard nextKey != appliedAppearanceKey else { return }
-        appliedAppearanceKey = nextKey
-        lastRenderedTitle = nil
-
-        guard nextKey.displayMode != .iconOnly else {
-            cachedTextAttributes = [:]
-            statusItem?.button?.attributedTitle = NSAttributedString(string: "")
-            statusItem?.button?.imagePosition = .imageOnly
-            baseStatusItemLength = NSStatusItem.squareLength
-            statusItem?.length = baseStatusItemLength
-            return
-        }
-
-        let widestSample = BatteryFormatter.widestMenuBarSample(
-            mode: nextKey.displayMode,
-            showDecimal: nextKey.showDecimal
-        )
-        let widestRenderedText = nextKey.showIcon ? (" " + widestSample) : widestSample
-        let maxTextWidth = ceil(Self.measureWidth(widestRenderedText))
-
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.alignment = .center
-
-        cachedTextAttributes = [
-            .font: Self.menuBarFont,
-            .baselineOffset: -0.3,
-            .paragraphStyle: paragraphStyle
-        ]
-
-        let iconBlockWidth: CGFloat = (nextKey.showIcon && nextKey.iconWidth > 0)
-            ? (nextKey.iconWidth + Self.iconToTitleSpacing)
-            : 0.0
-
-        statusItem?.button?.alignment = .center
-        statusItem?.button?.imagePosition = nextKey.showIcon ? .imageLeading : .noImage
-        baseStatusItemLength = ceil(maxTextWidth + iconBlockWidth + Self.statusItemHorizontalPadding)
-        statusItem?.length = baseStatusItemLength
-    }
-
     private func updateStatusBar(with snapshot: BatterySnapshot) {
-        guard let button = statusItem?.button else { return }
         let settings = AppSettings.shared
-
-        let rawText = BatteryFormatter.menuBarText(
+        let text = BatteryFormatter.menuBarText(
             for: snapshot,
             mode: settings.displayMode,
             showDecimal: settings.showDecimalWatts
         )
-        let shouldShowIcon = settings.showMenuBarIcon || rawText.isEmpty
-        let formattedTitle = rawText.isEmpty ? "" : (shouldShowIcon ? (" " + rawText) : rawText)
-        let symbol = shouldShowIcon ? snapshot.menuBarSymbolName : ""
+        let content = MenuBarContent(
+            text: text,
+            symbol: settings.showMenuBarIcon || text.isEmpty ? snapshot.menuBarSymbolName : nil
+        )
+        guard content != menuBarContent else { return }
+        menuBarContent = content
+        drawMenuBarContent()
+    }
 
-        if shouldShowIcon != lastRenderedShowIcon || symbol != lastRenderedSymbol {
-            lastRenderedShowIcon = shouldShowIcon
-            lastRenderedSymbol = symbol
+    @objc private func statusBarBackingChanged(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === statusItem?.button?.window else { return }
+        drawMenuBarContent()
+    }
 
-            if shouldShowIcon, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Pilgeç") {
-                let configured = img.withSymbolConfiguration(Self.menuBarSymbolConfig) ?? img
-                configured.isTemplate = true
-                button.image = configured
-            } else {
-                button.image = nil
-            }
-        }
-
-        let activeIconWidth = shouldShowIcon ? ceil(button.image?.size.width ?? 0) : 0
-        recalculateMenuBarLayoutIfNeeded(settings: settings, activeIconWidth: activeIconWidth)
-        let actualTextWidth = Self.measureWidth(formattedTitle)
-        let iconBlockWidth: CGFloat = (shouldShowIcon && !formattedTitle.isEmpty && activeIconWidth > 0)
-            ? (activeIconWidth + Self.iconToTitleSpacing)
-            : 0.0
-        statusItem?.length = max(baseStatusItemLength, ceil(actualTextWidth + iconBlockWidth))
-
-        if formattedTitle != lastRenderedTitle {
-            lastRenderedTitle = formattedTitle
-
-            if formattedTitle.isEmpty {
-                button.attributedTitle = NSAttributedString(string: "")
-            } else {
-                button.attributedTitle = NSAttributedString(string: formattedTitle, attributes: cachedTextAttributes)
-            }
-        }
+    private func drawMenuBarContent() {
+        guard let item = statusItem, let button = item.button, let content = menuBarContent else { return }
+        let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let scale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        guard let image = content.makeImage(dark: dark, scale: scale) else { return }
+        if item.length != image.size.width { item.length = image.size.width }
+        button.image = image
+        button.setAccessibilityLabel(image.accessibilityDescription)
     }
 
     private func evaluateThresholdAlerts(with snap: BatterySnapshot) {
