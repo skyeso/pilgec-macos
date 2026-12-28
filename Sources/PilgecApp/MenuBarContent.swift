@@ -36,19 +36,20 @@ struct MenuBarContent: Equatable {
         CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
     }
 
-    private static func fixedSlotWidth(for part: String, actualWidth: CGFloat, color: NSColor) -> CGFloat {
-        let reference: String?
+    // Punto cinsinden dizgi genişlikleri tema ve ekran ölçeğinden bağımsızdır.
+    private static let wattWidth = lineWidth(makePartLine("99.9W", color: .black))
+    private static let signedWattWidth = lineWidth(makePartLine("+99.9W", color: .black))
+    private static let percentPrefixWidth = lineWidth(makePartLine("%99", color: .black))
+    private static let percentSuffixWidth = lineWidth(makePartLine("99%", color: .black))
+
+    private static func fixedSlotWidth(for part: String, actualWidth: CGFloat) -> CGFloat {
         if part.hasSuffix("W") {
-            reference = (part.hasPrefix("+") || part.hasPrefix("-")) ? "+99.9W" : "99.9W"
-        } else if part.hasPrefix("%") {
-            reference = "%99"
-        } else if part.hasSuffix("%") {
-            reference = "99%"
-        } else {
-            reference = nil
+            let signed = part.hasPrefix("+") || part.hasPrefix("-")
+            return max(actualWidth, signed ? signedWattWidth : wattWidth)
         }
-        guard let reference else { return actualWidth }
-        return max(actualWidth, lineWidth(makePartLine(reference, color: color)))
+        if part.hasPrefix("%") { return max(actualWidth, percentPrefixWidth) }
+        if part.hasSuffix("%") { return max(actualWidth, percentSuffixWidth) }
+        return actualWidth
     }
 
     func makeImage(dark: Bool, scale: CGFloat) -> NSImage? {
@@ -70,14 +71,14 @@ struct MenuBarContent: Equatable {
         if parts.count == 2 {
             let leftLine = Self.makePartLine(parts[0], color: color)
             let leftWidth = Self.lineWidth(leftLine)
-            let leftSlotWidth = Self.fixedSlotWidth(for: parts[0], actualWidth: leftWidth, color: color)
+            let leftSlotWidth = Self.fixedSlotWidth(for: parts[0], actualWidth: leftWidth)
 
             let sepLine = Self.makeSeparatorLine(color: color)
             let sepWidth = Self.lineWidth(sepLine)
 
             let rightLine = Self.makePartLine(parts[1], color: color)
             let rightWidth = Self.lineWidth(rightLine)
-            let rightSlotWidth = Self.fixedSlotWidth(for: parts[1], actualWidth: rightWidth, color: color)
+            let rightSlotWidth = Self.fixedSlotWidth(for: parts[1], actualWidth: rightWidth)
 
             let sepX = pixel(textX + leftSlotWidth)
             let rightX = pixel(sepX + sepWidth)
@@ -96,7 +97,7 @@ struct MenuBarContent: Equatable {
         } else {
             let line = Self.makePartLine(text, color: color)
             let actualWidth = Self.lineWidth(line)
-            let slotWidth = Self.fixedSlotWidth(for: text, actualWidth: actualWidth, color: color)
+            let slotWidth = Self.fixedSlotWidth(for: text, actualWidth: actualWidth)
             width = ceil((textX + slotWidth) * scale) / scale
 
             drawText = { context, baselineY in

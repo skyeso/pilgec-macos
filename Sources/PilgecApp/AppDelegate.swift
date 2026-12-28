@@ -9,7 +9,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var monitor: PowerMonitor?
     private var panelController: StatusPanelController?
 
-    private var menuBarContent: MenuBarContent?
+    private struct MenuBarRenderKey: Equatable {
+        let content: MenuBarContent
+        let dark: Bool
+        let scale: CGFloat
+    }
+
+    private var lastMenuBarRender: MenuBarRenderKey?
+    private var appearanceRefreshPending = false
     private var appearanceObservation: NSKeyValueObservation?
 
     // Bildirim eşik takibi
@@ -84,8 +91,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         button.action = #selector(statusBarClicked(_:))
         button.sendAction(on: [.leftMouseDown, .rightMouseUp])
 
-        appearanceObservation = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.drawMenuBarContent() }
+        appearanceObservation = button.observe(\.effectiveAppearance) { [weak self] _, _ in
+            self?.scheduleMenuBarRefresh()
         }
         NotificationCenter.default.addObserver(
             self, selector: #selector(statusBarBackingChanged(_:)),
@@ -157,21 +164,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             text: text,
             symbol: settings.showMenuBarIcon || text.isEmpty ? snapshot.menuBarSymbolName : nil
         )
-        guard content != menuBarContent else { return }
-        menuBarContent = content
-        drawMenuBarContent()
+        drawMenuBarContent(content)
     }
 
     @objc private func statusBarBackingChanged(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === statusItem?.button?.window else { return }
-        drawMenuBarContent()
+        scheduleMenuBarRefresh()
     }
 
-    private func drawMenuBarContent() {
-        guard let item = statusItem, let button = item.button, let content = menuBarContent else { return }
+    // AppKit, menü çubuğu görüntüsünü alırken görünümü geçici olarak değiştirip geri yükler.
+    // Aynı turdaki bildirimleri birleştir ve son görünümü bir sonraki turda oku.
+    private func scheduleMenuBarRefresh() {
+        guard !appearanceRefreshPending else { return }
+        appearanceRefreshPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.appearanceRefreshPending = false
+            guard let content = self.lastMenuBarRender?.content else { return }
+            self.drawMenuBarContent(content)
+        }
+    }
+
+    private func drawMenuBarContent(_ content: MenuBarContent) {
+        guard let item = statusItem, let button = item.button else { return }
         let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let scale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        let key = MenuBarRenderKey(content: content, dark: dark, scale: scale)
+        guard key != lastMenuBarRender else { return }
         guard let image = content.makeImage(dark: dark, scale: scale) else { return }
+        lastMenuBarRender = key
         if item.length != image.size.width { item.length = image.size.width }
         button.image = image
         button.setAccessibilityLabel(image.accessibilityDescription)
