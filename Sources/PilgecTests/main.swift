@@ -115,8 +115,8 @@ let lowCurrentChargingSnap = BatterySnapshot(
 )
 assertTrue(
     BatteryFormatter.chargingStatusLine(for: lowCurrentChargingSnap, activeChargeLimit: 85, now: refDate)
-        == "Şarj Oluyor · %85'e 1 sa 3 dk (~20:01)",
-    "Düşük şarj gücünde tam dolum süresi kalan yüzdeye göre ölçeklenmeli"
+        == "Prize Takılı · Şarj Beklemede · Harici güçte",
+    "Sıfıra yakın akışta ham şarj bayrağı süre tahmini başlatmamalı"
 )
 
 let atChargeLimitSnap = BatterySnapshot(
@@ -129,11 +129,11 @@ let atChargeLimitSnap = BatterySnapshot(
     minutesRemaining: 850
 )
 assertTrue(
-    atChargeLimitSnap.flowState(activeChargeLimit: 90) == .pluggedInNotCharging &&
+    atChargeLimitSnap.flowState(activeChargeLimit: 90) == .charging &&
     BatteryFormatter.displayedMinutesRemaining(for: atChargeLimitSnap, activeChargeLimit: 90) == nil &&
     BatteryFormatter.chargingStatusLine(for: atChargeLimitSnap, activeChargeLimit: 90, now: refDate)
-        == "Prize Takılı · Şarj Beklemede · Harici güçte",
-    "Görünen yüzde sınırdayken pozitif akım bekleme durumunu veya kalan süreyi değiştirmemeli"
+        == "Şarj Oluyor",
+    "Yüzde sınıra ulaştığında gerçek pil akışı önceliklidir, geçmiş hedefe süre hesaplanmamalı"
 )
 
 let belowChargeLimitSnap = BatterySnapshot(

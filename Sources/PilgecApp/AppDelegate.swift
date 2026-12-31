@@ -3,7 +3,7 @@ import PilgecCore
 import UserNotifications
 
 public final class AppDelegate: NSObject, NSApplicationDelegate {
-    private static let showPanelNotification = Notification.Name("com.eso.pilgec.showPanel")
+    static let showPanelNotification = Notification.Name("\(Bundle.main.bundleIdentifier ?? "com.eso.pilgec").showPanel")
 
     private var statusItem: NSStatusItem?
     private var monitor: PowerMonitor?
@@ -16,6 +16,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var lastMenuBarRender: MenuBarRenderKey?
+    private let iconCache = MenuBarContent.IconCache()
     private var appearanceRefreshPending = false
     private var appearanceObservation: NSKeyValueObservation?
 
@@ -106,7 +107,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self = self else { return }
                 self.updateStatusBar(with: snapshot)
                 self.evaluateThresholdAlerts(with: snapshot)
-                self.panelController?.refreshIfVisible()
+                self.panelController?.powerSampleChanged()
             }
             if Thread.isMainThread {
                 apply()
@@ -115,14 +116,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        var interval = AppSettings.shared.refreshInterval
         AppSettings.shared.onChange = { [weak self] in
-            guard let self = self else { return }
-            self.monitor?.reconfigure()
-            self.panelController?.refreshIfVisible()
+            guard let self, let monitor = self.monitor else { return }
+            if interval != AppSettings.shared.refreshInterval {
+                interval = AppSettings.shared.refreshInterval
+                monitor.reconfigure()
+            } else {
+                self.updateStatusBar(with: monitor.latestSnapshot)
+                self.panelController?.refreshIfVisible()
+            }
         }
 
         panelController?.onVisibilityChanged = { [weak self] visible in
             self?.statusItem?.button?.highlight(visible)
+        }
+        panelController?.onPowerStateChanged = { [weak self] in
+            guard let self, let snapshot = self.monitor?.latestSnapshot else { return }
+            self.updateStatusBar(with: snapshot)
         }
     }
 
@@ -140,7 +151,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleSystemDidWake() {
+        panelController?.lowPowerMode.refresh()
         monitor?.recordSystemDidWake()
+        panelController?.refreshLimit()
         panelController?.refreshIfVisible()
     }
 
@@ -154,17 +167,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatusBar(with snapshot: BatterySnapshot) {
-        let settings = AppSettings.shared
-        let text = BatteryFormatter.menuBarText(
-            for: snapshot,
-            mode: settings.displayMode,
-            showDecimal: settings.showDecimalWatts
-        )
-        let content = MenuBarContent(
-            text: text,
-            symbol: settings.showMenuBarIcon || text.isEmpty ? snapshot.menuBarSymbolName : nil
-        )
-        drawMenuBarContent(content)
+        guard let panelController else { return }
+        let lowPower = panelController.lowPowerMode.state.enabled
+        drawMenuBarContent(MenuBarContent(snapshot: snapshot, settings: .shared, lowPower: lowPower))
     }
 
     @objc private func statusBarBackingChanged(_ notification: Notification) {
@@ -191,7 +196,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let scale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
         let key = MenuBarRenderKey(content: content, dark: dark, scale: scale)
         guard key != lastMenuBarRender else { return }
-        guard let image = content.makeImage(dark: dark, scale: scale) else { return }
+        guard let image = content.makeImage(dark: dark, scale: scale, iconCache: iconCache) else { return }
         lastMenuBarRender = key
         if item.length != image.size.width { item.length = image.size.width }
         button.image = image
@@ -213,7 +218,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
             if settings.notifyAt80Percent,
                !notified80InCurrentChargeCycle,
-               snap.isCharging,
+               snap.flowState == .charging,
                snap.percentage >= 80,
                snap.percentage < 99 {
                 notified80InCurrentChargeCycle = true

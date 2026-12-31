@@ -16,12 +16,39 @@ public enum PowerFlowState: Equatable, Sendable {
     }
 }
 
+/// Ardışık pil ölçümlerinden şarjı doğrular ve sonucu tüm görünümlerle paylaşır.
+public struct PowerFlowTracker {
+    private var positiveSince: TimeInterval?
+    private var charging = false
+
+    public init() {}
+
+    public mutating func update(_ sample: BatterySnapshot) -> BatterySnapshot {
+        var result = sample
+        // Şarj başladıktan sonra ufak dalgalanmalarda 1,5 W / 0,15 A alt eşiğini kullan.
+        let positive = charging
+            ? (sample.batteryFlowWatts >= 1.5 || sample.batteryAmperageA >= 0.15)
+            : sample.hasChargingFlow
+        if sample.externalConnected && sample.isInstalled && positive {
+            let start = min(positiveSince ?? sample.timestamp, sample.timestamp)
+            positiveSince = start
+            charging = sample.timestamp - start >= 2
+        } else {
+            positiveSince = nil
+            charging = false
+        }
+        result.confirmedCharging = charging
+        return result
+    }
+}
+
 public struct BatterySnapshot: Equatable, Sendable {
     public var timestamp: TimeInterval
     public var isInstalled: Bool
     public var percentage: Int                  // macOS UI yüzdesi (0..100)
     public var externalConnected: Bool
     public var isCharging: Bool
+    fileprivate var confirmedCharging: Bool?
     public var isFullyCharged: Bool
 
     // Güç değerleri (Watt)
@@ -121,29 +148,19 @@ public struct BatterySnapshot: Equatable, Sendable {
         self.adapterNegotiatedAmps = adapterNegotiatedAmps
     }
 
-    public var flowState: PowerFlowState {
-        if externalConnected {
-            if isCharging || batteryFlowWatts > 0.35 {
-                return .charging
-            }
-            if isFullyCharged || percentage >= 99 {
-                return .pluggedInFull
-            }
-            return .pluggedInNotCharging
-        }
-        return .discharging
+    fileprivate var hasChargingFlow: Bool {
+        batteryFlowWatts >= 2 || batteryAmperageA >= 0.2
     }
 
-    public func flowState(activeChargeLimit: Int?) -> PowerFlowState {
-        guard externalConnected,
-              let activeChargeLimit,
-              activeChargeLimit > 0,
-              activeChargeLimit < 100,
-              percentage >= activeChargeLimit else {
-            return flowState
-        }
+    public var flowState: PowerFlowState {
+        guard externalConnected else { return .discharging }
+        if confirmedCharging ?? hasChargingFlow { return .charging }
+        if percentage >= 100 || (isFullyCharged && percentage >= 99) { return .pluggedInFull }
         return .pluggedInNotCharging
     }
+
+    // Eski çağrılar için korunur. Yüzde sınırı yalnızca süre hesabını etkiler.
+    public func flowState(activeChargeLimit: Int?) -> PowerFlowState { flowState }
 
     /// Akıllı ana Watt değeri: Adaptördeyken prizden çekilen toplam anlık güç, pildeyken pilden çekilen anlık güç.
     public var primaryActiveWatts: Double {
@@ -256,7 +273,7 @@ public enum BatteryFormatter {
         activeChargeLimit: Int?,
         now: Date = Date()
     ) -> String {
-        let flowState = snapshot.flowState(activeChargeLimit: activeChargeLimit)
+        let flowState = snapshot.flowState
         let minutesRemaining = displayedMinutesRemaining(for: snapshot, activeChargeLimit: activeChargeLimit)
 
         if snapshot.externalConnected,
@@ -264,6 +281,7 @@ public enum BatteryFormatter {
            activeChargeLimit > 0,
            activeChargeLimit < 100,
            flowState == .charging {
+            guard snapshot.percentage < activeChargeLimit else { return flowState.statusTitle }
             guard let minutesRemaining else {
                 return "\(flowState.statusTitle) · %\(activeChargeLimit)'e süre hesaplanıyor…"
             }
@@ -286,7 +304,7 @@ public enum BatteryFormatter {
         }
 
         guard snapshot.percentage < activeChargeLimit,
-              snapshot.flowState(activeChargeLimit: activeChargeLimit) == .charging else {
+              snapshot.flowState == .charging else {
             return nil
         }
         return minutesToChargeLimit(for: snapshot, chargeLimit: activeChargeLimit)

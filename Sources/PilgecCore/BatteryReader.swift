@@ -173,7 +173,7 @@ public final class BatteryReader {
                 smartBatteryFlowWatts = tWatts
             }
         }
-        if !isCharging && externalConnected && abs(amperageMA) < 15 {
+        if !isCharging && externalConnected && abs(amperageMA) < 15 && abs(smartBatteryFlowWatts) < 1.5 {
             smartBatteryFlowWatts = 0.0
         }
 
@@ -218,12 +218,13 @@ public final class BatteryReader {
             // SMC hem adaptör hem sistem gücünü anlık veriyorsa pil akışını da 30 sn gecikmesiz tutarlı hesapla
             if let smcIn = smcAdapterWatts, let smcSys = smcSysWatts, smcIn >= 1.0 {
                 let netFlow = smcIn - smcSys
-                if fullyCharged || (!isCharging && abs(netFlow) < 1.5 && abs(amperageMA) < 50) {
+                if (fullyCharged || !isCharging) && abs(netFlow) < 1.5 && abs(amperageMA) < 50 {
                     batteryFlowWatts = 0.0
                 } else {
                     batteryFlowWatts = netFlow
                 }
-                if batteryVoltageV > 1.0 {
+                // Doğrudan okunan pozitif akımı, düşük bir SMC farkıyla silme.
+                if batteryVoltageV > 1.0 && amperageMA < 150 {
                     batteryAmperageA = batteryFlowWatts / batteryVoltageV
                 }
             } else {

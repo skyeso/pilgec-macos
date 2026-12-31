@@ -1,17 +1,21 @@
 # Pilgeç — Ultra Hafif macOS Pil & Canlı Güç (Watt) İzleyici ⚡
 
-> **Sürüm 1.1.4** · *Ensar Gemici katkılarıyla*
+> **Sürüm 1.2.0** · *Ensar Gemici katkılarıyla*
 
-**Pilgeç**, Apple Silicon ve Intel MacBook'lar için **saf Swift + AppKit + IOKit** ile geliştirilmiş **tüy kadar hafif** (`~100 KB` ikili boyut, `%0.0` boşta CPU, `0 MB` arka plan pencere belleği) yerel bir macOS menü çubuğu pil ve anlık güç (Watt) izleme uygulamasıdır.
+**Pilgeç**, macOS menü çubuğunda pil düzeyini ve anlık güç tüketimini gösterir. Hazır paketler Apple Silicon işlemcili Mac’ler içindir.
 
 ## Öne Çıkan Özellikler
 
+- **Menü çubuğu** için Klasik veya Pil İçi Yüzde (Okunaklı) stilini seçebilirsiniz. Watt gösterimi isteğe bağlıdır. Altı prizde bekleme göstergesi aynı genişliği korur. İlk seçim Pil İçi Şimşek’tir.
+- **Şarj durumu** ölçülen akıma ve güce göre belirlenir. Pil yüzdesi sınıra ulaşsa bile anlamlı pozitif akış iki saniye sürerse hem panel hem simge aktif şarjı gösterir.
+- **Düşük Güç Modu** kartı sistem ayarıyla eşzamanlı çalışır. Gerekirse ilk kullanımda yönetici onayıyla `/etc/sudoers.d/pilgec-lowpowermode` kuralı oluşturulur. Bu kural, hesabınızdaki tüm işlemlere yalnızca `/usr/bin/pmset -a lowpowermode 0` ve `/usr/bin/pmset -a lowpowermode 1` komutlarını parolasız çalıştırma yetkisi verir. Uygulamayı kaldırmak kuralı silmez.
+- **Şimdi Tam Şarj Et** kartı, adaptör takılıyken desteklenen şarj sınırlarını geçici olarak kaldırmak için macOS’un özel PowerUI arayüzünü kullanır. Sınıra dönmek için karta tekrar tıklayın. Pilgeç aynı oturumda başlattığı işlem için %100’de veya adaptör çıkarıldığında sınıra dönmeyi de dener. macOS sürümüne göre destek değişebilir. İşlem doğrulanamazsa Pil ayarlarından sınırı kontrol edin.
 - **Üçlü Canlı Watt Ölçümü (Doğrudan Çekirdek IOKit):**
   - **Adaptör Girişi:** USB-C PD / MagSafe üzerinden Mac'e giren toplam güç (`W`, `V`, `A`).
   - **Pil Akışı:** Pile giren şarj gücü (`+W`) veya pilden çekilen deşarj gücü (`-W`), anlık voltaj ve amper ile.
   - **Sistem Yükü:** MacBook'un o an harcadığı saf sistem gücü (`W`).
-- **Sıfır Alt Süreç & Tüy Mimari:**
-  - `ioreg` veya `pmset` gibi harici komutlar **çalıştırmaz**; doğrudan `IOServiceGetMatchingService("AppleSmartBattery")` + `AppleSmartBatteryPack` + `IOPowerSources` C API'lerinden `~35 µs` içinde okur.
+- **Pil ölçümü** doğrudan IOKit üzerinden yapılır.
+  - Düzenli ölçümler için `ioreg` veya `pmset` çalıştırılmaz.
   - **Geçici (Ephemeral) Pencere:** Açılır panel yalnızca menü çubuğuna tıkladığınızda oluşturulur; kapattığınız anda `NSPanel` ve CoreGraphics katmanı bellekten tamamen silinir (`panel = nil`).
   - `SwiftUI`, `Combine`, `WebKit` veya üçüncü parti hiçbir kütüphane içermez.
 - **Pil Sağlığı & Sıcaklık:**
@@ -24,7 +28,7 @@
 ## Kurulum
 
 ### Yöntem 1: Hazır DMG Paketi ile Kurulum
-1. Bu deponun **Releases** sayfasından en güncel `pilgec-v1.1.4.dmg` (veya `.zip`) dosyasını indirin.
+1. Bu deponun **Releases** sayfasından en güncel `pilgec-v1.2.0.dmg` (veya `.zip`) dosyasını indirin.
 2. `.dmg` dosyasını açıp **Pilgeç** simgesini **Applications (Uygulamalar)** klasörüne sürükleyin.
 3. İlk açılışta Gatekeeper uyarısı çıkarsa Terminal'de bir kez şu komutu çalıştırın:
 

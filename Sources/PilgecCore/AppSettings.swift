@@ -1,6 +1,38 @@
 import Foundation
 import ServiceManagement
 
+public enum MenuBarStyle: Int, CaseIterable, Sendable {
+    case classic = 0
+    case batteryPercentage = 1
+
+    public var label: String {
+        switch self {
+        case .classic:           return "Klasik"
+        case .batteryPercentage: return "Pil İçi Yüzde (Okunaklı)"
+        }
+    }
+}
+
+public enum PluggedInIndicator: Int, CaseIterable, Sendable {
+    case insideBolt = 5
+    case neutral = 0
+    case blueTip = 2 // Eski fiş tercihi artık aynı konumdaki mavi kutbu seçer.
+    case blueOutline = 1
+    case underline = 3
+    case coloredWatt = 4
+
+    public var label: String {
+        switch self {
+        case .insideBolt:  return "Pil İçi Şimşek"
+        case .neutral:     return "Sade (Nötr)"
+        case .blueTip:     return "Mavi Kutup"
+        case .blueOutline: return "Mavi Çerçeve"
+        case .underline:   return "Alt Gösterge Çizgisi"
+        case .coloredWatt: return "Renkli Watt"
+        }
+    }
+}
+
 public enum MenuBarDisplayMode: Int, CaseIterable, Sendable {
     case wattAndPercent = 0         // 67.8W · %46
     case wattOnly = 1               // 67.8W
@@ -47,6 +79,8 @@ public final class AppSettings {
     public static let shared = AppSettings()
 
     private enum Keys {
+        static let menuBarStyle = "pilgec.menuBarStyle"
+        static let pluggedInIndicator = "pilgec.pluggedInIndicator"
         static let displayMode = "pilgec.displayMode.v2"
         static let showMenuBarIcon = "pilgec.showMenuBarIcon"
         static let refreshInterval = "pilgec.refreshInterval"
@@ -59,6 +93,8 @@ public final class AppSettings {
     private let defaults: UserDefaults
     public var onChange: (() -> Void)?
 
+    public private(set) var menuBarStyle: MenuBarStyle
+    public private(set) var pluggedInIndicator: PluggedInIndicator
     public private(set) var displayMode: MenuBarDisplayMode
     public private(set) var showMenuBarIcon: Bool
     public private(set) var refreshInterval: RefreshIntervalPreset
@@ -70,6 +106,9 @@ public final class AppSettings {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
+        self.menuBarStyle = MenuBarStyle(rawValue: defaults.integer(forKey: Keys.menuBarStyle)) ?? .classic
+        let indicator = defaults.object(forKey: Keys.pluggedInIndicator) as? Int
+        self.pluggedInIndicator = indicator.flatMap(PluggedInIndicator.init(rawValue:)) ?? .insideBolt
         let rawMode = defaults.object(forKey: Keys.displayMode) as? Int ?? MenuBarDisplayMode.wattAndPercent.rawValue
         self.displayMode = MenuBarDisplayMode(rawValue: rawMode) ?? .wattAndPercent
 
@@ -96,6 +135,20 @@ public final class AppSettings {
         if !self.showMenuBarIcon && self.displayMode == .iconOnly {
             self.displayMode = .wattOnly
         }
+    }
+
+    public func setMenuBarStyle(_ style: MenuBarStyle) {
+        guard style != menuBarStyle else { return }
+        menuBarStyle = style
+        defaults.set(style.rawValue, forKey: Keys.menuBarStyle)
+        onChange?()
+    }
+
+    public func setPluggedInIndicator(_ indicator: PluggedInIndicator) {
+        guard indicator != pluggedInIndicator else { return }
+        pluggedInIndicator = indicator
+        defaults.set(indicator.rawValue, forKey: Keys.pluggedInIndicator)
+        onChange?()
     }
 
     public func setDisplayMode(_ mode: MenuBarDisplayMode) {

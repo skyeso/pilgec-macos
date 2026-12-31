@@ -5,6 +5,7 @@ import IOKit.ps
 /// Olay güdümlü (IOPS + IOKit Interest) ve uyku-duyarlı, zamanlayıcı birleştirmeli (coalesced) güç izleyicisi.
 public final class PowerMonitor {
     private let reader = BatteryReader()
+    private var flowTracker = PowerFlowTracker()
     private let settings: AppSettings
 
     private var timer: DispatchSourceTimer?
@@ -63,6 +64,7 @@ public final class PowerMonitor {
         guard isSleeping != sleeping else { return }
         isSleeping = sleeping
         if sleeping {
+            flowTracker = PowerFlowTracker()
             cancelTimer()
         } else {
             rebuildTimer()
@@ -71,16 +73,17 @@ public final class PowerMonitor {
     }
 
     public func recordSystemWillSleep() {
-        let snap = reader.readSnapshot()
+        let snap = flowTracker.update(reader.readSnapshot())
         latestSnapshot = snap
         sleepTracker.recordWillSleep(snapshot: snap)
+        flowTracker = PowerFlowTracker()
         isSleeping = true
         cancelTimer()
     }
 
     public func recordSystemDidWake() {
         isSleeping = false
-        let snap = reader.readSnapshot()
+        let snap = flowTracker.update(reader.readSnapshot())
         latestSnapshot = snap
         history.append(snap.primaryActiveWatts)
         sleepTracker.recordDidWake(snapshot: snap)
@@ -92,7 +95,7 @@ public final class PowerMonitor {
         let previousExternal = latestSnapshot.externalConnected
         let hadPrevious = hasInitialSample
 
-        let snap = reader.readSnapshot()
+        let snap = flowTracker.update(reader.readSnapshot())
         latestSnapshot = snap
         hasInitialSample = true
         history.append(snap.primaryActiveWatts)

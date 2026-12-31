@@ -1,7 +1,7 @@
 import AppKit
 import PilgecCore
 
-private enum Graphite {
+enum Graphite {
     static func rgb(_ hex: Int) -> NSColor {
         NSColor(srgbRed: CGFloat(hex >> 16) / 255, green: CGFloat((hex >> 8) & 255) / 255,
                 blue: CGFloat(hex & 255) / 255, alpha: 1)
@@ -23,16 +23,20 @@ private enum Graphite {
         return 35 + CGFloat(visibleRows) * topAppsRowStep
     }
 
-    static func cards(width: CGFloat, topAppCount: Int) -> (power: NSRect, info: NSRect, apps: NSRect) {
+    static func cards(width: CGFloat, topAppCount: Int, showFullCharge: Bool)
+        -> (power: NSRect, lowPower: NSRect, fullCharge: NSRect, info: NSRect, apps: NSRect) {
         let cardWidth = width - 2 * pad
         let powerRect = NSRect(x: pad, y: pad + header + bar + 2 * gap, width: cardWidth, height: power)
-        let infoRect = NSRect(x: pad, y: powerRect.maxY + gap, width: cardWidth, height: info)
+        let lowPowerRect = NSRect(x: pad, y: powerRect.maxY + gap, width: cardWidth, height: 42)
+        let fullChargeRect = showFullCharge ? lowPowerRect.offsetBy(dx: 0, dy: lowPowerRect.height + gap) : .zero
+        let infoY = (showFullCharge ? fullChargeRect : lowPowerRect).maxY + gap
+        let infoRect = NSRect(x: pad, y: infoY, width: cardWidth, height: info)
         let appsRect = NSRect(x: pad, y: infoRect.maxY + gap, width: cardWidth, height: topAppsCardHeight(for: topAppCount))
-        return (powerRect, infoRect, appsRect)
+        return (powerRect, lowPowerRect, fullChargeRect, infoRect, appsRect)
     }
 
-    static func totalHeight(width: CGFloat = 364, topAppCount: Int) -> CGFloat {
-        let layout = cards(width: width, topAppCount: topAppCount)
+    static func totalHeight(width: CGFloat = 364, topAppCount: Int, showFullCharge: Bool) -> CGFloat {
+        let layout = cards(width: width, topAppCount: topAppCount, showFullCharge: showFullCharge)
         return layout.apps.maxY + gap + action + pad
     }
 }
@@ -86,6 +90,153 @@ private final class EphemeralHUDPanel: NSPanel {
     }
 }
 
+private final class LowPowerButton: NSButton {
+    var onToggle: (() -> Void)?
+    private var mode = LowPowerModeController.State(enabled: false)
+    private static let amber = Graphite.rgb(0xFFD05B)
+    private static let neutral = Graphite.rgb(0xBBC1CC)
+    private static let icons = [neutral, amber].map { color in
+        NSImage(systemSymbolName: "battery.50percent", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold)
+                .applying(.init(paletteColors: [color])))
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        title = "Düşük Güç Modu"
+        isBordered = false
+        setButtonType(.momentaryChange)
+        target = self
+        action = #selector(toggleMode)
+        setAccessibilityLabel(title)
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic view only") }
+
+    @objc private func toggleMode() { onToggle?() }
+
+    func update(_ state: LowPowerModeController.State) {
+        mode = state
+        isEnabled = !state.pending
+        toolTip = state.failed ? "Değiştirilemedi. Tekrar deneyin."
+            : "Pilde ve prizde Düşük Güç Modu’nu \(state.enabled ? "kapat" : "aç")"
+        setAccessibilityValue(state.pending ? "Onay bekleniyor" : (state.enabled ? "Açık" : "Kapalı"))
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let active = mode.enabled
+        if let icon = Self.icons[active ? 1 : 0] {
+            let origin = NSPoint(x: Graphite.inset - icon.alignmentRect.minX,
+                                 y: bounds.midY - icon.alignmentRect.midY)
+            icon.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1)
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: active ? Self.amber : Graphite.rgb(0xF1F3F7)
+        ]
+        let size = title.size(withAttributes: attrs)
+        title.draw(at: NSPoint(x: Graphite.inset + 32, y: bounds.midY - size.height / 2), withAttributes: attrs)
+        let track = NSRect(x: bounds.maxX - Graphite.inset - 30, y: bounds.midY - 9, width: 30, height: 18)
+        if mode.pending || mode.failed {
+            let note = mode.pending ? "Bekleniyor…" : "Tekrar dene"
+            let style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: Self.neutral]
+            let noteSize = note.size(withAttributes: style)
+            note.draw(at: NSPoint(x: track.minX - noteSize.width - 10, y: bounds.midY - noteSize.height / 2),
+                      withAttributes: style)
+        }
+        let tint = active ? Self.amber : Graphite.rgb(0x666D7B)
+        tint.withAlphaComponent(isHighlighted || mode.pending ? 0.65 : 1).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 9, yRadius: 9).fill()
+        (active ? Graphite.card : NSColor.white).setFill()
+        NSBezierPath(ovalIn: NSRect(x: track.minX + (active ? 14 : 2), y: track.minY + 2, width: 14, height: 14)).fill()
+    }
+}
+
+private final class FullChargeButton: NSButton {
+    var onPress: (() -> Void)?
+    private var row: FullChargeSession.Row = .hidden
+    private var detail = ""
+    private static let green = Graphite.rgb(0x55DB80)
+    private static let icon = NSImage(systemSymbolName: "battery.100percent.bolt", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold)
+            .applying(.init(paletteColors: [green])))
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        isBordered = false
+        setButtonType(.momentaryChange)
+        target = self
+        action = #selector(press)
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic view only") }
+
+    @objc private func press() { onPress?() }
+
+    func update(_ newRow: FullChargeSession.Row, snapshot: BatterySnapshot) {
+        let label: String
+        let note: String
+        switch newRow {
+        case .hidden:
+            row = .hidden
+            isHidden = true
+            return
+        case .start: (label, note) = ("Şimdi Tam Şarj Et", "%100’e kadar")
+        case .pending: (label, note) = ("Şarj hedefi güncelleniyor…", "")
+        case .settings: (label, note) = ("Şimdi Tam Şarj Et", "Pil ayarları ↗")
+        case .restoreSettings: (label, note) = ("Sınıra dön", "Pil ayarları ↗")
+        case .active:
+            label = snapshot.percentage == 100 ? "Pil Tam Dolu" :
+                (snapshot.flowState == .charging ? "Tam Şarj Ediliyor…" : "Tam Şarj Etkin")
+            note = "Sınıra dön"
+        }
+        guard row != newRow || title != label else { return }
+        row = newRow
+        isHidden = false
+        title = label
+        detail = note
+        isEnabled = row != .pending
+        switch row {
+        case .settings: toolTip = "Pil ayarlarını aç. Geçici tam şarj için macOS pil menüsünü kullan."
+        case .restoreSettings: toolTip = "Şarj sınırını Pil ayarlarında kontrol et"
+        case .active: toolTip = "Geçici tam şarjı bitir ve kayıtlı sınıra dön"
+        default: toolTip = "macOS şarj sınırını geçici olarak kaldır"
+        }
+        setAccessibilityLabel([label, note].filter { !$0.isEmpty }.joined(separator: ", "))
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isHighlighted {
+            Graphite.hover.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 11, yRadius: 11).fill()
+        }
+        if let icon = Self.icon {
+            icon.draw(at: NSPoint(x: Graphite.inset - icon.alignmentRect.minX, y: bounds.midY - icon.alignmentRect.midY),
+                      from: .zero, operation: .sourceOver, fraction: 1)
+        }
+        let style: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Graphite.rgb(0xF1F3F7)
+        ]
+        title.draw(at: NSPoint(x: Graphite.inset + 32, y: bounds.midY - title.size(withAttributes: style).height / 2),
+                   withAttributes: style)
+        let hint: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: Self.green
+        ]
+        let size = detail.size(withAttributes: hint)
+        detail.draw(at: NSPoint(x: bounds.maxX - Graphite.inset - size.width, y: bounds.midY - size.height / 2),
+                    withAttributes: hint)
+    }
+}
+
+private func openBatterySettings() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
+        NSWorkspace.shared.open(url)
+    }
+}
+
 /// Kapandığında bellekten tamamen silinen (0 MB pencere/katman izi) saf AppKit + CoreGraphics durum paneli.
 public final class StatusPanelController {
     private static let panelWidth: CGFloat = 364
@@ -97,6 +248,8 @@ public final class StatusPanelController {
 
     private var panel: EphemeralHUDPanel?
     private weak var dashboardView: DashboardCanvasView?
+    private weak var fullChargeSurface: GraphiteSurface?
+    private weak var infoCardSurface: GraphiteSurface?
     private weak var appsCardSurface: GraphiteSurface?
     private weak var anchorStatusButton: NSStatusBarButton?
 
@@ -107,6 +260,8 @@ public final class StatusPanelController {
     private var isShowingSubmenu = false
 
     public var onVisibilityChanged: ((Bool) -> Void)?
+    var onPowerStateChanged: (() -> Void)?
+    let lowPowerMode = LowPowerModeController()
 
     public var isVisible: Bool {
         panel?.isVisible ?? false
@@ -116,10 +271,15 @@ public final class StatusPanelController {
     private let limitQueue = DispatchQueue(label: "com.eso.pilgec.chargeLimit")
     private var readingLimit = false
     private var pendingLimit = false
-    private var systemLimit: Int?
+    private var fullCharge = FullChargeSession()
+    private var systemLimit: Int? { fullCharge.reading.limit }
 
     public init(monitor: PowerMonitor) {
         self.monitor = monitor
+        lowPowerMode.onChange = { [weak self] state in
+            self?.dashboardView?.lowPowerButton.update(state)
+            self?.onPowerStateChanged?()
+        }
         _ = limitEvents
         self.topAppsMonitor.onUpdate = { [weak self] apps in
             guard let self = self else { return }
@@ -127,7 +287,6 @@ public final class StatusPanelController {
             self.hasCompletedTopAppsSample = true
             guard self.isVisible, let view = self.dashboardView else { return }
             view.hasCompletedTopAppsSample = true
-            view.topApps = apps
             self.updatePanelHeightIfNeeded()
             view.needsDisplay = true
         }
@@ -138,7 +297,7 @@ public final class StatusPanelController {
     }
 
     func refreshLimit() {
-        guard !readingLimit else { pendingLimit = true; return }
+        guard !readingLimit, fullCharge.pending == nil else { pendingLimit = true; return }
         readingLimit = true
         let onAC = monitor.latestSnapshot.externalConnected
         limitQueue.async { [weak self] in
@@ -146,15 +305,46 @@ public final class StatusPanelController {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.readingLimit = false
-                if self.systemLimit != value {
-                    self.systemLimit = value
-                    self.dashboardView?.chargeLimit = value
-                    self.dashboardView?.needsDisplay = true
+                if self.fullCharge.reading != value {
+                    self.fullCharge.observe(value)
+                    self.refreshIfVisible()
                 }
                 if self.pendingLimit {
                     self.pendingLimit = false
                     self.refreshLimit()
                 }
+            }
+        }
+    }
+
+    private func fullChargeClicked() {
+        let snapshot = monitor.latestSnapshot
+        switch fullCharge.row(for: snapshot) {
+        case .settings, .restoreSettings:
+            close()
+            openBatterySettings()
+        default:
+            if let operation = fullCharge.begin(for: snapshot) {
+                performChargeChange(operation, automatic: false)
+            }
+        }
+    }
+
+    private func performChargeChange(_ operation: FullChargeSession.Operation, automatic: Bool) {
+        let onAC = monitor.latestSnapshot.externalConnected
+        dashboardView?.fullChargeButton.update(.pending, snapshot: monitor.latestSnapshot)
+        limitQueue.async { [weak self] in
+            let result = SystemChargeLimit.change(operation, onAC: onAC)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let confirmed = self.fullCharge.complete(accepted: result.accepted, with: result.reading)
+                self.powerSampleChanged()
+                if !confirmed, !automatic, self.isVisible, self.monitor.latestSnapshot.externalConnected {
+                    self.close()
+                    openBatterySettings()
+                }
+                self.pendingLimit = false
+                self.refreshLimit()
             }
         }
     }
@@ -175,8 +365,9 @@ public final class StatusPanelController {
         closeGeneration &+= 1
         self.anchorStatusButton = anchorButton
 
+        lowPowerMode.refresh()
         refreshLimit()
-        if let existing = panel {
+        if let existing = panel, dashboardView != nil {
             latestTopApps = []
             hasCompletedTopAppsSample = false
             dashboardView?.chargeLimit = systemLimit
@@ -193,7 +384,9 @@ public final class StatusPanelController {
 
         latestTopApps = []
         hasCompletedTopAppsSample = false
-        let initialHeight = Graphite.totalHeight(width: Self.panelWidth, topAppCount: 0)
+        let fullChargeRow = fullCharge.row(for: monitor.latestSnapshot)
+        let initialHeight = Graphite.totalHeight(width: Self.panelWidth, topAppCount: 0,
+                                                showFullCharge: fullChargeRow != .hidden)
         let rect = NSRect(x: 0, y: 0, width: Self.panelWidth, height: initialHeight)
         let newPanel = EphemeralHUDPanel(
             contentRect: rect,
@@ -217,14 +410,27 @@ public final class StatusPanelController {
         }
 
         let container = GraphiteSurface(frame: rect, card: false)
-        let cards = Graphite.cards(width: rect.width, topAppCount: 0)
+        let cards = Graphite.cards(width: rect.width, topAppCount: 0, showFullCharge: fullChargeRow != .hidden)
         container.addSubview(GraphiteSurface(frame: cards.power, card: true))
-        container.addSubview(GraphiteSurface(frame: cards.info, card: true))
+        container.addSubview(GraphiteSurface(frame: cards.lowPower, card: true))
+        let chargeSurface = GraphiteSurface(frame: cards.fullCharge, card: true)
+        chargeSurface.isHidden = fullChargeRow == .hidden
+        container.addSubview(chargeSurface)
+        let infoSurface = GraphiteSurface(frame: cards.info, card: true)
+        container.addSubview(infoSurface)
         let appsSurface = GraphiteSurface(frame: cards.apps, card: true)
         container.addSubview(appsSurface)
 
         let canvas = DashboardCanvasView(frame: rect)
         canvas.wantsLayer = true
+        canvas.lowPowerButton.frame = cards.lowPower
+        canvas.lowPowerButton.update(lowPowerMode.state)
+        canvas.lowPowerButton.onToggle = { [weak self] in self?.lowPowerMode.toggle() }
+        canvas.addSubview(canvas.lowPowerButton)
+        canvas.fullChargeButton.frame = cards.fullCharge
+        canvas.fullChargeButton.update(fullChargeRow, snapshot: monitor.latestSnapshot)
+        canvas.fullChargeButton.onPress = { [weak self] in self?.fullChargeClicked() }
+        canvas.addSubview(canvas.fullChargeButton)
         canvas.chargeLimit = systemLimit
         canvas.snapshot = monitor.latestSnapshot
         canvas.historyValues = monitor.history.chronologicalValues
@@ -247,6 +453,8 @@ public final class StatusPanelController {
         newPanel.contentView = container
 
         self.panel = newPanel
+        self.fullChargeSurface = chargeSurface
+        self.infoCardSurface = infoSurface
         self.appsCardSurface = appsSurface
         self.dashboardView = canvas
 
@@ -276,6 +484,8 @@ public final class StatusPanelController {
 
         activePanel.orderOut(nil)
         self.dashboardView = nil
+        self.fullChargeSurface = nil
+        self.infoCardSurface = nil
         self.appsCardSurface = nil
 
         let expectedGen = closeGeneration
@@ -289,6 +499,13 @@ public final class StatusPanelController {
         }
     }
 
+    func powerSampleChanged() {
+        if let operation = fullCharge.finishIfNeeded(for: monitor.latestSnapshot) {
+            performChargeChange(operation, automatic: true)
+        }
+        refreshIfVisible()
+    }
+
     public func refreshIfVisible() {
         guard isVisible, let view = dashboardView else { return }
         view.chargeLimit = systemLimit
@@ -296,16 +513,29 @@ public final class StatusPanelController {
         view.historyValues = monitor.history.chronologicalValues
         view.sleepRecord = monitor.sleepTracker.lastRecord
         view.hasCompletedTopAppsSample = hasCompletedTopAppsSample
-        view.topApps = latestTopApps
         updatePanelHeightIfNeeded()
         view.needsDisplay = true
     }
 
     private func updatePanelHeightIfNeeded(targetPanel: NSPanel? = nil) {
-        guard let activePanel = targetPanel ?? panel else { return }
-        let desiredHeight = Graphite.totalHeight(width: Self.panelWidth, topAppCount: latestTopApps.count)
-        let cards = Graphite.cards(width: Self.panelWidth, topAppCount: latestTopApps.count)
+        guard let activePanel = targetPanel ?? panel, let view = dashboardView else { return }
+        let row = fullCharge.row(for: monitor.latestSnapshot)
+        let show = row != .hidden
+        let screen = anchorStatusButton?.window?.screen ?? NSScreen.main
+        let maxHeight = (screen?.visibleFrame.height ?? .greatestFiniteMagnitude) - 16
+        var count = min(latestTopApps.count, 5)
+        while count > 1 && Graphite.totalHeight(topAppCount: count, showFullCharge: show) > maxHeight {
+            count -= 1
+        }
+        let desiredHeight = Graphite.totalHeight(width: Self.panelWidth, topAppCount: count, showFullCharge: show)
+        let cards = Graphite.cards(width: Self.panelWidth, topAppCount: count, showFullCharge: show)
+        fullChargeSurface?.isHidden = !show
+        fullChargeSurface?.frame = cards.fullCharge
+        infoCardSurface?.frame = cards.info
         appsCardSurface?.frame = cards.apps
+        view.fullChargeButton.frame = cards.fullCharge
+        view.fullChargeButton.update(row, snapshot: monitor.latestSnapshot)
+        view.topApps = Array(latestTopApps.prefix(count))
         guard abs(activePanel.frame.height - desiredHeight) > 0.5 else { return }
         let newSize = NSSize(width: Self.panelWidth, height: desiredHeight)
         activePanel.contentView?.frame = NSRect(origin: .zero, size: newSize)
@@ -383,7 +613,7 @@ public final class StatusPanelController {
     }
 }
 
-// MARK: - Saf CoreGraphics Çizim Tuvali (AutoLayout yok, alt görünüm ağacı yok)
+// MARK: - CoreGraphics çizim tuvali
 
 private final class DashboardCanvasView: NSView {
     override var isOpaque: Bool { false }
@@ -398,6 +628,8 @@ private final class DashboardCanvasView: NSView {
     var snapshot = BatterySnapshot()
     var historyValues: [Float] = []
     var sleepRecord: SleepDrainRecord?
+    let lowPowerButton = LowPowerButton(frame: .zero)
+    let fullChargeButton = FullChargeButton(frame: .zero)
     var chargeLimit: Int?
     var hasCompletedTopAppsSample = false
     var topApps: [TopConsumerApp] = [] {
@@ -440,7 +672,7 @@ private final class DashboardCanvasView: NSView {
     }
 
     private func topAppRowRect(at index: Int) -> NSRect {
-        let cards = Graphite.cards(width: bounds.width, topAppCount: topApps.count)
+        let cards = Graphite.cards(width: bounds.width, topAppCount: topApps.count, showFullCharge: !fullChargeButton.isHidden)
         let appsCard = cards.apps
         let itemY = appsCard.minY + 31 + CGFloat(index) * Graphite.topAppsRowStep
         return NSRect(x: appsCard.minX + 8, y: itemY - 2, width: appsCard.width - 16, height: 20)
@@ -497,9 +729,7 @@ private final class DashboardCanvasView: NSView {
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if limitRow.contains(pt) {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
-                NSWorkspace.shared.open(url)
-            }
+            openBatterySettings()
         } else if settingsButtonRect.contains(pt) {
             onSettingsClicked?(settingsButtonRect, self)
         } else if quitButtonRect.contains(pt) {
@@ -518,7 +748,8 @@ private final class DashboardCanvasView: NSView {
         let w = bounds.width
         let pad = Graphite.pad
         let inset = Graphite.inset
-        let (powerCard, infoCard, appsCard) = Graphite.cards(width: w, topAppCount: topApps.count)
+        let (powerCard, _, _, infoCard, appsCard) = Graphite.cards(width: w, topAppCount: topApps.count,
+                                                                 showFullCharge: !fullChargeButton.isHidden)
 
         // 1) ÜST BÖLÜM: Yüzde, Şarj Sınırı Rozeti, Watt ve Pil Çubuğu
         let pctString = "%\(snapshot.percentage)"
@@ -529,7 +760,7 @@ private final class DashboardCanvasView: NSView {
         )
 
         let activeChargeLimit = chargeLimit
-        let flowState = snapshot.flowState(activeChargeLimit: activeChargeLimit)
+        let flowState = snapshot.flowState
         let heroWattStr = BatteryFormatter.wattsSpaced(snapshot.primaryActiveWatts, signed: false)
         let heroSubLabel = snapshot.externalConnected ? "Adaptörden Çekilen" : "Anlık Pil Tüketimi"
         let heroFont = NSFont.monospacedDigitSystemFont(ofSize: 20, weight: .semibold)

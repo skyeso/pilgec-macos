@@ -37,6 +37,10 @@ let package = Package(
             name: "PilgecTests",
             dependencies: ["PilgecCore"],
             path: "Sources/PilgecTests"
+        ),
+        .testTarget(
+            name: "MenuBarTests",
+            dependencies: ["Pilgec", "PilgecCore"]
         )
     ]
 )
