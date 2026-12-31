@@ -1,6 +1,6 @@
 # Pilgeç — Ultra Hafif macOS Pil & Canlı Güç (Watt) İzleyici ⚡
 
-> **Sürüm 1.2.0** · *Ensar Gemici katkılarıyla*
+> **Sürüm 1.2.0** 
 
 **Pilgeç**, macOS menü çubuğunda pil düzeyini ve anlık güç tüketimini gösterir. Hazır paketler Apple Silicon işlemcili Mac’ler içindir.
 
