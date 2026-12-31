@@ -9,9 +9,6 @@ import PilgecCore
 final class TopAppsMonitor {
     private static let initialDeltaDelaySeconds: Double = 0.8
     private static let repeatIntervalSeconds: Double = 2.0
-    private static let minimumVisibleEnergyImpact: Double = TopProcessGrouper.defaultMinimumEnergyImpact
-    private static let emaNewWeight: Double = 0.55
-    private static let emaPrevWeight: Double = 0.45
 
     private static let ticksToSeconds: Double = {
         var info = mach_timebase_info_data_t()
@@ -44,12 +41,11 @@ final class TopAppsMonitor {
     // Yalnızca `samplerQueue` üzerinde tutulan ve panel kapandığında tamamen silinen durumlar
     private var previousUsageByPID: [Int32: RUsageSnapshot] = [:]
     private var pathCache: [ProcessIdentity: String] = [:]
-    private var smoothedEnergyByBundle: [String: Double] = [:]
-    private var lastAppMetaByBundle: [String: TopConsumerApp] = [:]
-    private var hasCompletedFirstDelta = false
+    private var computePower: ComputePowerReader?
+    private var previousHostCPU: HostCPU?
     private var previousMachTime: UInt64 = 0
 
-    var onUpdate: (([TopConsumerApp]) -> Void)?
+    var onUpdate: ((TopAppsSample) -> Void)?
 
     deinit {
         stop()
@@ -93,9 +89,8 @@ final class TopAppsMonitor {
             guard let self = self else { return }
             self.previousUsageByPID.removeAll()
             self.pathCache.removeAll()
-            self.smoothedEnergyByBundle.removeAll()
-            self.lastAppMetaByBundle.removeAll()
-            self.hasCompletedFirstDelta = false
+            self.computePower = nil
+            self.previousHostCPU = nil
             self.previousMachTime = 0
         }
     }
@@ -124,9 +119,9 @@ final class TopAppsMonitor {
 
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                self.isSamplingInFlight = false
                 guard self.isActive, self.generation == expectedGeneration else { return }
-                self.onUpdate?(topApps)
+                self.isSamplingInFlight = false
+                if let topApps { self.onUpdate?(topApps) }
             }
         }
     }
@@ -134,9 +129,11 @@ final class TopAppsMonitor {
     private func captureBaselineOnQueue() {
         previousUsageByPID.removeAll(keepingCapacity: true)
         let pids = Self.listAllPIDs()
+        computePower = ComputePowerReader()
+        previousHostCPU = HostCPU()
         let nowMach = mach_absolute_time()
 
-        for pid in pids where pid > 1 {
+        for pid in pids where pid > 0 {
             if let snap = Self.readRUsageV4(pid: pid) {
                 previousUsageByPID[pid] = snap
             }
@@ -147,12 +144,18 @@ final class TopAppsMonitor {
     private func sampleEnergyDeltaOnQueue(
         runningApps: [RunningAppMetadata],
         selfPID: Int32
-    ) -> [TopConsumerApp] {
+    ) -> TopAppsSample? {
         let pids = Self.listAllPIDs()
         let nowMach = mach_absolute_time()
         let prevMach = previousMachTime
         let elapsedMach = nowMach > prevMach ? (nowMach - prevMach) : 0
         let elapsedSeconds = Double(elapsedMach) * Self.ticksToSeconds
+
+        let hostCPU = HostCPU()
+        let hostImpact = previousHostCPU.flatMap { hostCPU?.impact(since: $0) } ?? 0
+        previousHostCPU = hostCPU
+        let computeWatts = computePower?.sample(elapsedSeconds: elapsedSeconds)
+        var observedCPUSeconds = 0.0
 
         let sleepPreventingPIDs = Self.querySleepPreventingPIDs()
 
@@ -204,6 +207,7 @@ final class TopAppsMonitor {
                 }
 
                 let cpuDeltaSeconds = Double(deltaCPUTicks) * Self.ticksToSeconds
+                observedCPUSeconds += cpuDeltaSeconds
                 let score = TopProcessGrouper.computeProcessEnergyScore(
                     cpuDeltaSeconds: cpuDeltaSeconds,
                     deltaWakeups: deltaWakeups,
@@ -247,84 +251,39 @@ final class TopAppsMonitor {
             pathCache = pathCache.filter { activeIdentities.contains($0.key) }
         }
 
-        guard elapsedSeconds > 0.05 else {
-            return []
-        }
-
-        // EMA yumuşatma öncesi tüm aktif kullanıcı .app paketlerinin ham skorlarını al
-        let rawAppScores = TopProcessGrouper.groupEnergySamples(
-            samples,
-            runningApps: runningApps,
-            excludedPIDs: [selfPID],
-            minimumEnergyImpact: 0.05,
-            limit: 64
+        guard elapsedSeconds > 0.05 else { return nil }
+        let observedImpact = 100 * observedCPUSeconds / elapsedSeconds
+        return TopAppsSample(
+            processes: samples, runningApps: runningApps, selfPID: selfPID,
+            missingCPUImpact: max(0, hostImpact - observedImpact), computeWatts: computeWatts
         )
-
-        return applyEMASmoothingAndSort(rawAppScores)
     }
 
-    private func applyEMASmoothingAndSort(_ currentApps: [TopConsumerApp]) -> [TopConsumerApp] {
-        var currentByBundle: [String: TopConsumerApp] = [:]
-        currentByBundle.reserveCapacity(currentApps.count)
-        for app in currentApps {
-            let key = app.iconPath.isEmpty ? app.name : app.iconPath
-            currentByBundle[key] = app
-            lastAppMetaByBundle[key] = app
-        }
+    /// Bazı sistem süreçlerinde rusage izni yoktur. Yalnızca eksik CPU payını
+    /// eklemek için tüm çekirdeklerdeki etkin süreyi aynı ölçeğe çevir.
+    private struct HostCPU {
+        let user, system, idle, nice: UInt32
 
-        if !hasCompletedFirstDelta {
-            hasCompletedFirstDelta = true
-            smoothedEnergyByBundle.removeAll(keepingCapacity: true)
-            for (key, app) in currentByBundle {
-                smoothedEnergyByBundle[key] = app.energyImpact
-            }
-        } else {
-            let allKeys = Set(smoothedEnergyByBundle.keys).union(currentByBundle.keys)
-            var nextSmoothed: [String: Double] = [:]
-            nextSmoothed.reserveCapacity(allKeys.count)
-
-            for key in allKeys {
-                let curVal = currentByBundle[key]?.energyImpact ?? 0.0
-                let prevVal = smoothedEnergyByBundle[key] ?? 0.0
-                let blended = (Self.emaNewWeight * curVal) + (Self.emaPrevWeight * prevVal)
-                if blended >= 0.25 {
-                    nextSmoothed[key] = blended
-                } else {
-                    lastAppMetaByBundle.removeValue(forKey: key)
+        init?() {
+            var load = host_cpu_load_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: load) / MemoryLayout<integer_t>.size)
+            let host = mach_host_self()
+            defer { mach_port_deallocate(mach_task_self_, host) }
+            let result = withUnsafeMutablePointer(to: &load) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
                 }
             }
-            smoothedEnergyByBundle = nextSmoothed
+            guard result == KERN_SUCCESS else { return nil }
+            (user, system, idle, nice) = load.cpu_ticks
         }
 
-        var visible: [TopConsumerApp] = []
-        for (key, smoothedVal) in smoothedEnergyByBundle {
-            let roundedScore = (smoothedVal * 10.0).rounded() / 10.0
-            guard smoothedVal >= Self.minimumVisibleEnergyImpact,
-                  roundedScore >= Self.minimumVisibleEnergyImpact,
-                  let meta = lastAppMetaByBundle[key] else {
-                continue
-            }
-            let currentlyPreventsSleep = currentByBundle[key]?.preventsSleep ?? false
-            visible.append(
-                TopConsumerApp(
-                    name: meta.name,
-                    energyImpact: roundedScore,
-                    iconPath: meta.iconPath,
-                    pid: meta.pid,
-                    preventsSleep: currentlyPreventsSleep
-                )
-            )
+        func impact(since previous: HostCPU) -> Double? {
+            let busy = Double(user &- previous.user) + Double(system &- previous.system) + Double(nice &- previous.nice)
+            let total = busy + Double(idle &- previous.idle)
+            guard total > 0 else { return nil }
+            return 100 * Double(ProcessInfo.processInfo.activeProcessorCount) * busy / total
         }
-
-        // Her zaman gösterilen nihai Enerji Etkisi skoruna göre büyükten küçüğe sırala
-        visible.sort { a, b in
-            if a.energyImpact != b.energyImpact {
-                return a.energyImpact > b.energyImpact
-            }
-            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-        }
-
-        return Array(visible.prefix(5))
     }
 
     private static func readRUsageV4(pid: Int32) -> RUsageSnapshot? {

@@ -12,18 +12,13 @@ struct FullChargeSession {
     enum Operation: Equatable {
         case start(Int)
         case restore
+        case select(Int)
 
-        var expectedLimit: Int {
+        func confirmed(by reading: Reading, restoring original: Int?) -> Bool {
             switch self {
-            case .start(let limit): return limit
-            case .restore: return 100
-            }
-        }
-
-        func confirmed(by reading: Reading) -> Bool {
-            switch self {
-            case .start: return reading.mode == .temporary
-            case .restore: return reading.mode == .limited
+            case .start: return reading.mode == .temporary && reading.limit == 100
+            case .restore: return original.map { reading.matches($0) } ?? false
+            case .select(let target): return reading.matches(target)
             }
         }
     }
@@ -33,16 +28,25 @@ struct FullChargeSession {
     private var previousLimit: Int?
     private var failed = false
 
+    var displayedLimit: Int? {
+        if case .select(let target) = pending { return target }
+        return reading.limit
+    }
+
     mutating func observe(_ value: Reading) {
         if reading != value { failed = false }
         reading = value
-        if value.mode == .limited || value.mode == .settings { previousLimit = nil }
+        if value.verified { previousLimit = value.restoreLimit }
     }
 
     func row(for snapshot: BatterySnapshot) -> Row {
         guard snapshot.isInstalled, snapshot.externalConnected else { return .hidden }
-        if pending != nil { return .pending }
-        if reading.mode == .temporary { return failed ? .restoreSettings : .active }
+        if let pending {
+            if case .select = pending, reading.mode != .temporary,
+               reading.mode != .limited || snapshot.percentage >= 100 { return .hidden }
+            return .pending
+        }
+        if reading.mode == .temporary { return failed || previousLimit == nil ? .restoreSettings : .active }
         guard let limit = reading.limit, (80..<100).contains(limit),
               reading.mode != .cached, snapshot.percentage < 100 else { return .hidden }
         return failed || reading.mode == .settings ? .settings : .start
@@ -59,11 +63,20 @@ struct FullChargeSession {
         return pending
     }
 
-    // Yalnızca bu oturumda başlatılan ve hâlâ geçerli olan istisnayı sonlandır.
-    // Başka bir uygulamadan veya macOS menüsünden başlatılan işlemlere dokunma.
+    mutating func select(_ limit: Int) -> Operation? {
+        guard pending == nil, SystemChargeLimit.valid.contains(limit), !reading.matches(limit) else { return nil }
+        pending = .select(limit)
+        return pending
+    }
+
+    func shouldFinish(for snapshot: BatterySnapshot) -> Bool {
+        previousLimit != nil && pending == nil && !failed && snapshot.isInstalled &&
+            (reading.mode == .temporary || reading.restoreLimit != nil) &&
+            (!snapshot.externalConnected || snapshot.percentage >= 100)
+    }
+
     mutating func finishIfNeeded(for snapshot: BatterySnapshot) -> Operation? {
-        guard previousLimit != nil, pending == nil, reading.mode == .temporary, snapshot.isInstalled,
-              !snapshot.externalConnected || snapshot.percentage >= 100 else { return nil }
+        guard shouldFinish(for: snapshot) else { return nil }
         pending = .restore
         return pending
     }
@@ -71,18 +84,12 @@ struct FullChargeSession {
     @discardableResult
     mutating func complete(accepted: Bool, with value: Reading) -> Bool {
         guard let operation = pending else { return false }
-        let original = previousLimit
+        let confirmed = accepted && operation.confirmed(by: value, restoring: previousLimit)
         pending = nil
         observe(value)
-        failed = !operation.confirmed(by: value)
-        switch operation {
-        case .start(let limit):
-            // Başka bir istemcinin eşzamanlı isteğini sahiplenme.
-            previousLimit = accepted && !failed ? limit : nil
-        case .restore:
-            if let original, value.limit != original { failed = true }
-            previousLimit = nil
-        }
-        return !failed
+        if case .select = operation { return confirmed }
+        failed = !confirmed
+        if case .start(let limit) = operation { previousLimit = confirmed ? limit : nil }
+        return confirmed
     }
 }

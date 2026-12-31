@@ -25,7 +25,10 @@ enum MenuBarContent: Equatable {
                     return dark
                         ? NSColor(srgbRed: 0.32, green: 0.83, blue: 1, alpha: 1)
                         : NSColor(srgbRed: 0, green: 0.35, blue: 0.74, alpha: 1)
-                case .charging: return BatteryIcon.Fill.charging.colors(dark: dark).background
+                case .charging:
+                    return dark
+                        ? BatteryIcon.Fill.charging.lightBoxColor
+                        : BatteryIcon.Fill.charging.color(dark: false)
                 }
             }
         }
@@ -46,12 +49,13 @@ enum MenuBarContent: Equatable {
                 for: snapshot, mode: settings.displayMode, showDecimal: settings.showDecimalWatts
             )
             self = .classic(text: text, symbol: settings.showMenuBarIcon || text.isEmpty ? snapshot.menuBarSymbolName : nil)
-        case .batteryPercentage:
+        case .batteryLight, .batteryDark:
             let charging = snapshot.flowState == .charging
             let waiting = snapshot.externalConnected && !charging
             let indicator = settings.pluggedInIndicator
             let icon = BatteryIcon(percentage: snapshot.percentage, charging: charging, lowPower: lowPower,
-                                   indicator: waiting ? indicator : .neutral)
+                                   indicator: waiting ? indicator : .neutral,
+                                   style: settings.menuBarStyle == .batteryLight ? .lightBox : .darkBackground)
             let mode = settings.displayMode.batteryMode
             guard mode != .percentOnly else {
                 self = .battery(icon)
@@ -70,7 +74,7 @@ enum MenuBarContent: Equatable {
         }
     }
 
-    // Watt sık değişse bile pil gövdesini ve çift maskeli rakamları tekrar çizme.
+    // Watt sık değişse bile pil simgesini tekrar çizme.
     final class IconCache {
         private var last: (icon: BatteryIcon, dark: Bool, scale: CGFloat, image: NSImage)?
 
@@ -116,7 +120,7 @@ enum MenuBarContent: Equatable {
     }
 
     private static let height: CGFloat = 24
-    private static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .heavy)
+    static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .heavy)
     private static let unitFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
     private static let separatorFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
 

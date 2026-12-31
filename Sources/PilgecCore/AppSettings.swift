@@ -3,12 +3,17 @@ import ServiceManagement
 
 public enum MenuBarStyle: Int, CaseIterable, Sendable {
     case classic = 0
-    case batteryPercentage = 1
+    case batteryLight = 1 // Önceki tek pil içi seçimi açık kutuyla başlar.
+    case batteryDark = 2
+
+    @available(*, deprecated, renamed: "batteryLight")
+    public static var batteryPercentage: Self { .batteryLight }
 
     public var label: String {
         switch self {
-        case .classic:           return "Klasik"
-        case .batteryPercentage: return "Pil İçi Yüzde (Okunaklı)"
+        case .classic:      return "Klasik"
+        case .batteryLight: return "Pil İçi (Açık Kutu / Siyah Rakam)"
+        case .batteryDark:  return "Pil İçi (Koyu Zemin / Beyaz Rakam)"
         }
     }
 }
@@ -57,6 +62,18 @@ public enum MenuBarDisplayMode: Int, CaseIterable, Sendable {
     }
 }
 
+public enum TopAppsMetric: Int, CaseIterable, Sendable {
+    case estimatedWatts = 0
+    case energyImpact = 1
+
+    public var label: String {
+        switch self {
+        case .estimatedWatts: return "Tahmini Watt (~W)"
+        case .energyImpact:   return "Enerji Etkisi"
+        }
+    }
+}
+
 public enum RefreshIntervalPreset: Int, CaseIterable, Sendable {
     case fast1s = 1
     case balanced2s = 2
@@ -82,6 +99,7 @@ public final class AppSettings {
         static let menuBarStyle = "pilgec.menuBarStyle"
         static let pluggedInIndicator = "pilgec.pluggedInIndicator"
         static let displayMode = "pilgec.displayMode.v2"
+        static let topAppsMetric = "pilgec.topAppsMetric"
         static let showMenuBarIcon = "pilgec.showMenuBarIcon"
         static let refreshInterval = "pilgec.refreshInterval"
         static let notifyAt80 = "pilgec.notifyAt80"
@@ -96,6 +114,7 @@ public final class AppSettings {
     public private(set) var menuBarStyle: MenuBarStyle
     public private(set) var pluggedInIndicator: PluggedInIndicator
     public private(set) var displayMode: MenuBarDisplayMode
+    public private(set) var topAppsMetric: TopAppsMetric
     public private(set) var showMenuBarIcon: Bool
     public private(set) var refreshInterval: RefreshIntervalPreset
     public private(set) var notifyAt80Percent: Bool
@@ -106,11 +125,13 @@ public final class AppSettings {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
-        self.menuBarStyle = MenuBarStyle(rawValue: defaults.integer(forKey: Keys.menuBarStyle)) ?? .classic
+        let style = defaults.object(forKey: Keys.menuBarStyle) as? Int
+        self.menuBarStyle = style.flatMap(MenuBarStyle.init(rawValue:)) ?? .batteryLight
         let indicator = defaults.object(forKey: Keys.pluggedInIndicator) as? Int
         self.pluggedInIndicator = indicator.flatMap(PluggedInIndicator.init(rawValue:)) ?? .insideBolt
         let rawMode = defaults.object(forKey: Keys.displayMode) as? Int ?? MenuBarDisplayMode.wattAndPercent.rawValue
         self.displayMode = MenuBarDisplayMode(rawValue: rawMode) ?? .wattAndPercent
+        self.topAppsMetric = TopAppsMetric(rawValue: defaults.integer(forKey: Keys.topAppsMetric)) ?? .estimatedWatts
 
         if defaults.object(forKey: Keys.showMenuBarIcon) == nil {
             self.showMenuBarIcon = true
@@ -168,6 +189,13 @@ public final class AppSettings {
             displayMode = .wattOnly
             defaults.set(displayMode.rawValue, forKey: Keys.displayMode)
         }
+        onChange?()
+    }
+
+    public func setTopAppsMetric(_ metric: TopAppsMetric) {
+        guard metric != topAppsMetric else { return }
+        topAppsMetric = metric
+        defaults.set(metric.rawValue, forKey: Keys.topAppsMetric)
         onChange?()
     }
 

@@ -22,15 +22,14 @@ public final class SettingsMenuHandler: NSObject {
         }
         menu.addItem(.separator())
 
-        if settings.menuBarStyle == .classic {
+        switch settings.menuBarStyle {
+        case .classic:
             addIconToggle(to: menu, settings: settings)
-        } else {
-            addPluggedInIndicator(to: menu, settings: settings)
-        }
-        addDecimalToggle(to: menu, settings: settings)
-        if settings.menuBarStyle == .classic {
+            addDecimalToggle(to: menu, settings: settings)
             addClassicModes(to: menu, settings: settings)
-        } else {
+        case .batteryLight, .batteryDark:
+            addPluggedInIndicator(to: menu, settings: settings)
+            addDecimalToggle(to: menu, settings: settings)
             addBatteryModes(to: menu, settings: settings)
         }
 
@@ -112,6 +111,18 @@ public final class SettingsMenuHandler: NSObject {
     }
 
     private func addGeneralOptions(to menu: NSMenu, settings: AppSettings) {
+        let topApps = NSMenuItem(title: "En Çok Tüketenler", action: nil, keyEquivalent: "")
+        let metrics = NSMenu()
+        for metric in TopAppsMetric.allCases {
+            let item = NSMenuItem(title: metric.label, action: #selector(selectTopAppsMetric(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = metric.rawValue
+            item.state = metric == settings.topAppsMetric ? .on : .off
+            metrics.addItem(item)
+        }
+        topApps.submenu = metrics
+        menu.addItem(topApps)
+
         let refreshRoot = NSMenuItem(title: "Yenileme Sıklığı", action: nil, keyEquivalent: "")
         let refreshSub = NSMenu()
         for preset in RefreshIntervalPreset.allCases {
@@ -181,6 +192,11 @@ public final class SettingsMenuHandler: NSObject {
     @objc private func selectDisplayMode(_ sender: NSMenuItem) {
         guard let mode = MenuBarDisplayMode(rawValue: sender.tag) else { return }
         AppSettings.shared.setDisplayMode(mode)
+    }
+
+    @objc private func selectTopAppsMetric(_ sender: NSMenuItem) {
+        guard let metric = TopAppsMetric(rawValue: sender.tag) else { return }
+        AppSettings.shared.setTopAppsMetric(metric)
     }
 
     @objc private func selectRefreshInterval(_ sender: NSMenuItem) {

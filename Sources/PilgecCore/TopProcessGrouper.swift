@@ -26,6 +26,8 @@ public struct TopConsumerApp: Equatable, Sendable {
     public let name: String
     /// Etkinlik Monitörü benzeri bileşik Enerji Etkisi skoru (örn. 14.2, 3.8).
     public let energyImpact: Double
+    /// Watt payı için yuvarlanmamış süreç toplamı. Uyku engeli puanı yalnızca eski göstergede kullanılır.
+    public let activityScore: Double
     public let iconPath: String
     public let pid: Int32?
     public let preventsSleep: Bool
@@ -43,12 +45,14 @@ public struct TopConsumerApp: Equatable, Sendable {
     public init(
         name: String,
         energyImpact: Double,
+        activityScore: Double? = nil,
         iconPath: String,
         pid: Int32? = nil,
         preventsSleep: Bool = false
     ) {
         self.name = name
         self.energyImpact = energyImpact
+        self.activityScore = activityScore ?? energyImpact
         self.iconPath = iconPath
         self.pid = pid
         self.preventsSleep = preventsSleep
@@ -283,6 +287,7 @@ public enum TopProcessGrouper {
                 TopConsumerApp(
                     name: bucket.name,
                     energyImpact: roundedScore,
+                    activityScore: bucket.baseEnergy,
                     iconPath: bucket.iconPath,
                     pid: bucket.primaryPID,
                     preventsSleep: bucket.preventsSleep

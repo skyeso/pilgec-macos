@@ -10,7 +10,7 @@
 - (unsigned char)getMCLLimitWithError:(NSError **)error;
 - (NSUInteger)isMCLCurrentlyEnabled:(NSError **)error;
 - (BOOL)temporarilyDisableMCL:(NSError **)error;
-- (BOOL)enableMCL:(NSError **)error;
+- (BOOL)setMCLLimit:(unsigned char)limit error:(NSError **)error;
 @end
 
 // Tüm çağrılar aynı seri şarj kuyruğunda. Özel API değişirse denetimi macOS'a bırak.
@@ -45,37 +45,57 @@ int PilgecManualLimit(void) {
 int PilgecManualMode(void) {
     @try {
         Class cls = [client class];
-        if (!cls || !matches(cls, @selector(isMCLCurrentlyEnabled:), "Q24@0:8^@16") ||
-            !matches(cls, @selector(temporarilyDisableMCL:), "B24@0:8^@16") ||
-            !matches(cls, @selector(enableMCL:), "B24@0:8^@16")) return -1;
+        if (!cls || !matches(cls, @selector(isMCLCurrentlyEnabled:), "Q24@0:8^@16")) return -1;
         NSError *error = nil;
         NSUInteger mode = [client isMCLCurrentlyEnabled:&error];
-        if (!error && (mode == 1 || mode == 3)) return (int)mode;
+        if (!error && mode <= 3) return (int)mode;
     } @catch (NSException *exception) {}
     return -1;
 }
 
-// Yalnızca geçici istisnayı başlat veya macOS'un sakladığı sınırı yeniden etkinleştir.
-// Kalıcı bir yüzde yazma. Eski bir ekran görüntüsüne dayanarak işlem yapma.
-bool PilgecRequestTemporaryCharge(int expectedLimit, bool restore) {
+// nil yalnızca istek kabul edildiğinde döner. Sonucu ayrıca PowerUI'dan oku.
+static NSString *writeError(NSString *method, BOOL accepted, NSError *error) {
+    if (error) {
+        return [NSString stringWithFormat:@"%@ — %@ (%@ %ld)", method, error.localizedDescription,
+                error.domain, (long)error.code];
+    }
+    return accepted ? nil : [NSString stringWithFormat:@"macOS %@ isteğini reddetti.", method];
+}
+
+NSString *PilgecStartTemporaryCharge(int expectedLimit) {
     @try {
-        if (PilgecManualLimit() != expectedLimit) return false;
-        if (restore) {
-            if (expectedLimit != 100 || PilgecManualMode() != 3) return false;
-        } else {
-            if (expectedLimit < 80 || expectedLimit >= 100 || expectedLimit % 5 ||
-                PilgecManualMode() != 1) return false;
-            CFTypeRef info = IOPSCopyPowerSourcesInfo();
-            if (!info) return false;
-            CFStringRef source = IOPSGetProvidingPowerSourceType(info);
-            BOOL connected = source && CFEqual(source, CFSTR(kIOPSACPowerValue));
-            CFRelease(info);
-            if (!connected) return false;
-        }
+        if (expectedLimit < 80 || expectedLimit >= 100 || expectedLimit % 5 ||
+            PilgecManualLimit() != expectedLimit || PilgecManualMode() != 1)
+            return @"Etkin şarj sınırı doğrulanamadı.";
+        if (!matches([client class], @selector(temporarilyDisableMCL:), "B24@0:8^@16"))
+            return @"PowerUI temporarilyDisableMCL: desteklenmiyor.";
+        CFTypeRef info = IOPSCopyPowerSourcesInfo();
+        if (!info) return @"Güç kaynağı okunamadı.";
+        CFStringRef source = IOPSGetProvidingPowerSourceType(info);
+        BOOL connected = source && CFEqual(source, CFSTR(kIOPSACPowerValue));
+        CFRelease(info);
+        if (!connected) return @"Geçici tam şarj için adaptör bağlayın.";
         NSError *error = nil;
-        BOOL accepted = restore ? [client enableMCL:&error] : [client temporarilyDisableMCL:&error];
-        return accepted && !error;
+        BOOL accepted = [client temporarilyDisableMCL:&error];
+        return writeError(@"temporarilyDisableMCL:", accepted, error);
     } @catch (NSException *exception) {
-        return false;
+        return [@"temporarilyDisableMCL: " stringByAppendingString:exception.name];
+    }
+}
+
+NSString *PilgecSetManualLimit(int limit, int expectedLimit, bool expectedTemporary) {
+    @try {
+        if (limit < 80 || limit > 100 || limit % 5) return @"Geçersiz şarj sınırı.";
+        int current = PilgecManualLimit();
+        int mode = PilgecManualMode();
+        if (current != expectedLimit || mode < 0 || (mode == 3) != expectedTemporary ||
+            (current < 100 && mode != 1)) return @"Şarj sınırı değişti veya doğrulanamadı.";
+        if (!matches([client class], @selector(setMCLLimit:error:), "B28@0:8C16^@20"))
+            return @"PowerUI setMCLLimit:error: desteklenmiyor.";
+        NSError *error = nil;
+        BOOL accepted = [client setMCLLimit:(unsigned char)limit error:&error];
+        return writeError(@"setMCLLimit:error:", accepted, error);
+    } @catch (NSException *exception) {
+        return [@"setMCLLimit:error: " stringByAppendingString:exception.name];
     }
 }

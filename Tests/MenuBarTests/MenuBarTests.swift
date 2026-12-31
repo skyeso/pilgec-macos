@@ -58,7 +58,7 @@ struct MenuBarTests {
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         let settings = AppSettings(defaults: defaults)
-        settings.setMenuBarStyle(.batteryPercentage)
+        settings.setMenuBarStyle(.batteryLight)
         settings.setDisplayMode(.percentOnly)
         settings.setPluggedInIndicator(choice)
         var tracker = PowerFlowTracker()
@@ -97,24 +97,117 @@ struct MenuBarTests {
         defaults.set(false, forKey: "pilgec.showMenuBarIcon")
         defaults.set(false, forKey: "pilgec.showDecimal")
         let settings = AppSettings(defaults: defaults)
+        #expect(settings.menuBarStyle == .batteryLight)
+        settings.setMenuBarStyle(.classic)
         let snapshot = BatterySnapshot(percentage: 85, systemLoadWatts: 7.8)
         let classic = MenuBarContent(snapshot: snapshot, settings: settings, lowPower: false)
         #expect(classic == .classic(text: "%85 · 8W", symbol: nil))
 
         var changes: [MenuBarStyle] = []
         settings.onChange = { [unowned settings] in changes.append(settings.menuBarStyle) }
-        settings.setMenuBarStyle(.batteryPercentage)
-        settings.setMenuBarStyle(.batteryPercentage)
-        #expect(changes == [.batteryPercentage])
+        settings.setMenuBarStyle(.batteryLight)
+        settings.setMenuBarStyle(.batteryLight)
+        #expect(changes == [.batteryLight])
         let reloaded = AppSettings(defaults: try #require(UserDefaults(suiteName: domain)))
-        #expect(reloaded.menuBarStyle == .batteryPercentage)
+        #expect(reloaded.menuBarStyle == .batteryLight)
         #expect(MenuBarContent(snapshot: snapshot, settings: reloaded, lowPower: false)
                 == .battery(BatteryIcon(percentage: 85, charging: false, lowPower: false),
                             watt: .init(text: "8W", afterIcon: true)))
         reloaded.setMenuBarStyle(.classic)
         #expect(MenuBarContent(snapshot: snapshot, settings: AppSettings(defaults: defaults), lowPower: false) == classic)
         defaults.set(999, forKey: "pilgec.menuBarStyle")
-        #expect(AppSettings(defaults: defaults).menuBarStyle == .classic)
+        #expect(AppSettings(defaults: defaults).menuBarStyle == .batteryLight)
+    }
+
+    @Test("İki pil stili arasında geçiş simgeyi anında yeniler ve seçimi saklar")
+    @MainActor
+    func liveBatteryStyle() throws {
+        #expect(MenuBarStyle.allCases.map(\.label) == [
+            "Klasik", "Pil İçi (Açık Kutu / Siyah Rakam)", "Pil İçi (Koyu Zemin / Beyaz Rakam)"
+        ])
+        let domain = "pilgec.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set(1, forKey: "pilgec.menuBarStyle")
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.menuBarStyle == .batteryLight)
+        let sample = BatterySnapshot(percentage: 85, externalConnected: true, adapterInputWatts: 59.4)
+        func content() -> MenuBarContent {
+            MenuBarContent(snapshot: sample, settings: settings, lowPower: false)
+        }
+        let initial = content()
+        var updates: [MenuBarContent] = []
+        settings.onChange = { updates.append(content()) }
+        defer { settings.onChange = nil }
+        settings.setMenuBarStyle(.batteryDark)
+        settings.setMenuBarStyle(.batteryDark)
+        #expect(AppSettings(defaults: defaults).menuBarStyle == .batteryDark)
+        settings.setMenuBarStyle(.batteryLight)
+        #expect(AppSettings(defaults: defaults).menuBarStyle == .batteryLight)
+        #expect(updates.count == 2)
+        #expect(updates.first != initial && updates.last == initial)
+        guard case let .battery(light, watts) = initial,
+              case let .battery(dark, otherWatts) = updates.first else {
+            Issue.record("Her iki stilde pil simgesi bekleniyor")
+            return
+        }
+        #expect(light.style == .lightBox && dark.style == .darkBackground)
+        #expect(light.indicator == .insideBolt && dark.indicator == .insideBolt)
+        #expect(watts == otherWatts)
+        let cache = MenuBarContent.IconCache()
+        let first = try #require(cache.image(for: light, dark: true, scale: 2))
+        let second = try #require(cache.image(for: dark, dark: true, scale: 2))
+        #expect(first !== second && first.size == second.size)
+    }
+
+    @Test("Açık kutuda siyah rakamlar ve şimşek, opak dolgu ve durum renkleri",
+          arguments: [1, 2], [false, true])
+    @MainActor
+    func lightBoxPixels(scale: Int, dark: Bool) throws {
+        func renderBox(_ level: Int, charging: Bool = false, lowPower: Bool = false,
+                       indicator: PluggedInIndicator = .neutral) throws -> NSBitmapImageRep {
+            let icon = BatteryIcon(percentage: level, charging: charging, lowPower: lowPower,
+                                   indicator: indicator, style: .lightBox)
+            let image = try #require(MenuBarContent.battery(icon).makeImage(dark: dark, scale: CGFloat(scale)))
+            return try #require(image.representations.first as? NSBitmapImageRep)
+        }
+        let regular = try renderBox(69)
+        let full = try #require(regular.colorAt(x: 5 * scale, y: 11 * scale))
+        let empty = try #require(regular.colorAt(x: 29 * scale, y: 11 * scale))
+        #expect(full.alphaComponent == 1 && empty.alphaComponent == 1)
+        #expect(abs(full.redComponent - 0.94) < 0.01 && abs(empty.redComponent - 0.62) < 0.01)
+        let charging = try renderBox(38, charging: true)
+        let green = try #require(charging.colorAt(x: 5 * scale, y: 11 * scale))
+        #expect(abs(green.greenComponent - 0.88) < 0.01 && green.redComponent < 0.22)
+        let lowPower = try renderBox(76, lowPower: true)
+        let amber = try #require(lowPower.colorAt(x: 5 * scale, y: 11 * scale))
+        #expect(amber.redComponent > amber.greenComponent && amber.blueComponent < 0.1)
+        let critical = try renderBox(19)
+        let red = try #require(critical.colorAt(x: 5 * scale, y: 11 * scale))
+        #expect(red.redComponent > red.greenComponent + 0.5)
+
+        for level in [38, 69, 76, 85, 100] {
+            let withBolt = level >= 85
+            let bitmap = try renderBox(level, charging: level == 38 || level == 76,
+                                       indicator: withBolt ? .insideBolt : .neutral)
+            var ink = CGRect.null
+            var hasBlack = false
+            for x in 3 * scale..<31 * scale {
+                for y in 6 * scale..<16 * scale {
+                    let pixel = bitmap.colorAt(x: x, y: y)!
+                    if max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) == 0 {
+                        hasBlack = true
+                    }
+                    if max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) < 0.3 {
+                        ink = ink.union(CGRect(x: x, y: y, width: 1, height: 1))
+                    }
+                }
+            }
+            #expect(hasBlack && !ink.isNull)
+            #expect(abs(ink.midY - CGFloat(11 * scale)) <= 1)
+            #expect(ink.minX >= CGFloat(4 * scale) && ink.maxX <= CGFloat(30 * scale))
+            if withBolt { #expect(ink.maxX >= CGFloat(26 * scale)) }
+        }
     }
 
     @Test("Klasik watt tercihleri pil içi yüzdeye taşınır", arguments: MenuBarDisplayMode.allCases)
@@ -124,7 +217,7 @@ struct MenuBarTests {
         defer { defaults.removePersistentDomain(forName: domain) }
         let settings = AppSettings(defaults: defaults)
         settings.setDisplayMode(mode)
-        settings.setMenuBarStyle(.batteryPercentage)
+        settings.setMenuBarStyle(.batteryLight)
         var snapshot = BatterySnapshot(percentage: 85, externalConnected: true,
                                        adapterInputWatts: 49, batteryFlowWatts: -3.4)
         var tracker = PowerFlowTracker()
@@ -158,28 +251,39 @@ struct MenuBarTests {
 
     @MainActor
     private func render(_ level: Int, dark: Bool, scale: Int, charging: Bool = false,
-                        lowPower: Bool = false) throws -> NSBitmapImageRep {
-        let content = MenuBarContent.battery(BatteryIcon(percentage: level, charging: charging, lowPower: lowPower))
+                        lowPower: Bool = false, indicator: PluggedInIndicator = .neutral) throws -> NSBitmapImageRep {
+        let content = MenuBarContent.battery(BatteryIcon(percentage: level, charging: charging, lowPower: lowPower,
+                                                        indicator: indicator, style: .darkBackground))
         let image = try #require(content.makeImage(dark: dark, scale: CGFloat(scale)))
         return try #require(image.representations.first as? NSBitmapImageRep)
     }
 
-    @Test("Kalın rakamlar ayrık ve gövde içinde kalır", arguments: [1, 2])
+    // Yarı saydam beyaz zemini tam opak beyaz rakamlardan ayır.
+    private func whiteInk(_ pixel: NSColor) -> CGFloat {
+        min(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) * pixel.alphaComponent
+    }
+
+    @Test("Rakamlar Watt boyunda, ayrık ve gövdenin ortasında kalır", arguments: [1, 2], [false, true])
     @MainActor
-    func digitSpacing(scale: Int) throws {
-        #expect(BatteryIcon.font == NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .black))
-        for level in Array(45...65) + [85, 100] {
-            let bitmap = try render(level, dark: false, scale: scale)
-            let split = 2 * scale + Int((Double(30 * scale * level) / 100).rounded())
-            // Açık temada dolgunun üzerinde beyaz, şeffaf alanda siyah rakamları say.
+    func digitSpacing(scale: Int, dark: Bool) throws {
+        let s = CGFloat(scale)
+        let icon = BatteryIcon(percentage: 85, charging: false, lowPower: false, style: .darkBackground)
+        let sample = MenuBarContent.battery(icon, watt: .init(text: "85W", afterIcon: true))
+        let image = try #require(sample.makeImage(dark: dark, scale: s))
+        let rep = try #require(image.representations.first as? NSBitmapImageRep)
+        let wattHeight = (0..<rep.pixelsHigh).filter { y in
+            (37 * scale..<rep.pixelsWide).contains { x in rep.colorAt(x: x, y: y)!.alphaComponent > 0.5 }
+        }.count
+        #expect(wattHeight >= 9 * scale)
+        for level in [0, 1, 8, 19, 20, 21, 45, 50, 53, 58, 65, 69, 71, 85, 99, 100] {
+            let bitmap = try render(level, dark: dark, scale: scale)
             var ink = CGRect.null
             var runs = 0, previous = false
-            for x in (4 * scale)..<(30 * scale) {
+            for x in (2 * scale)..<(32 * scale) {
                 var occupied = false
-                for y in (5 * scale)..<(17 * scale) {
+                for y in (4 * scale)..<(18 * scale) {
                     let pixel = bitmap.colorAt(x: x, y: y)!
-                    let coverage = x < split ? pixel.redComponent : pixel.alphaComponent
-                    if coverage > 0.5 {
+                    if whiteInk(pixel) > 0.75 {
                         occupied = true
                         ink = ink.union(CGRect(x: x, y: y, width: 1, height: 1))
                     }
@@ -188,8 +292,10 @@ struct MenuBarTests {
                 previous = occupied
             }
             #expect(runs == String(level).count, "Rakam aralığı %\(level)")
-            #expect(ink.minX > CGFloat(4 * scale) && ink.maxX < CGFloat(30 * scale), "Yatay boşluk %\(level)")
-            #expect(ink.minY > CGFloat(5 * scale) && ink.maxY < CGFloat(17 * scale), "Dikey boşluk %\(level)")
+            #expect(ink.minX >= 4 * s && ink.maxX <= 30 * s, "Yatay boşluk %\(level)")
+            #expect(abs(ink.midY - 11 * s) <= 0.5, "Dikey merkez %\(level)")
+            #expect(ink.height >= (dark ? 9 : 10) * s && ink.height <= 11.5 * s, "Rakam yüksekliği %\(level)")
+            #expect(abs(ink.height - CGFloat(wattHeight)) <= 1.5 * s, "Watt ile fark %\(level)")
         }
     }
 
@@ -223,63 +329,111 @@ struct MenuBarTests {
         #expect(cache.image(for: icon, dark: true, scale: s) !== plain)
     }
 
-    @Test("Boş, bir piksellik ve tam dolu pil", arguments: [1, 2], [false, true])
+    @Test("30 × 14 pt gövdenin dört köşesi yuvarlak, yanları düz kalır")
     @MainActor
-    func extremes(scale: Int, dark: Bool) throws {
-        let empty = try render(0, dark: dark, scale: scale)
-        let one = try render(1, dark: dark, scale: scale)
-        let full = try render(100, dark: dark, scale: scale)
-        #expect(full.pixelsHigh == 22 * scale)
-        #expect(full.pixelsWide == 37 * scale)
-        let x = 2 * scale, y = 11 * scale
-        #expect(empty.colorAt(x: x, y: y)?.alphaComponent == 0)
-        #expect(one.colorAt(x: x, y: y)?.alphaComponent == 1)
-        #expect(one.colorAt(x: x + 1, y: y)?.alphaComponent == 0)
-        #expect(full.colorAt(x: 32 * scale - 1, y: y)?.alphaComponent == 1)
-
-        // Tam doluyken ters renkli "100" gövdenin dört kenarından da içeride kalmalı.
-        var ink = CGRect.null
-        for y in (5 * scale)..<(17 * scale) {
-            for x in (2 * scale)..<(32 * scale) {
-                let pixel = full.colorAt(x: x, y: y)!
-                if pixel.alphaComponent > 0.9 && (dark ? pixel.redComponent < 0.4 : pixel.redComponent > 0.6) {
-                    ink = ink.union(CGRect(x: x, y: y, width: 1, height: 1))
-                }
+    func batteryCorners() throws {
+        let rep = try render(100, dark: true, scale: 2)
+        for (x, innerX) in [(4, 7), (63, 60)] {
+            for (y, innerY) in [(8, 10), (35, 33)] {
+                #expect(rep.colorAt(x: x, y: y)!.alphaComponent == 0)
+                // Köşenin içinde %48 beyaz dolgu ile yarım puntoluk kenar üst üste gelir.
+                let inner = rep.colorAt(x: innerX, y: innerY)!
+                #expect((0.47...0.67).contains(inner.alphaComponent) && inner.redComponent == 1)
             }
         }
-        #expect(ink.width > CGFloat(18 * scale))
-        #expect(ink.minX >= CGFloat(4 * scale) && ink.maxX <= CGFloat(30 * scale))
-        #expect(ink.minY > CGFloat(5 * scale) && ink.maxY < CGFloat(17 * scale))
     }
 
-    @Test("Doluluk sınırında rakamlar iki tarafta da kontrastlı", arguments: [45, 50, 55, 60, 65], [false, true])
+    @Test("Gövdenin iki ucunda %1 ve %99 mavi çerçevede de görünür", arguments: [1, 2], [false, true])
     @MainActor
-    func clipping(level: Int, dark: Bool) throws {
-        let bitmap = try render(level, dark: dark, scale: 2)
-        let split = 4 + Int((60.0 * Double(level) / 100).rounded())
-        var filledInk = 0, emptyInk = 0
-        for y in 11..<33 {
-            for x in 10..<58 {
-                let pixel = bitmap.colorAt(x: x, y: y)!
-                guard pixel.alphaComponent > 0.8 else { continue }
-                let light = pixel.redComponent > 0.5
-                if x < split && light != dark { filledInk += 1 }
-                if x >= split && light == dark { emptyInk += 1 }
+    func extremes(scale: Int, dark: Bool) throws {
+        for indicator in [PluggedInIndicator.neutral, .blueOutline] {
+            func bitmap(_ level: Int) throws -> NSBitmapImageRep {
+                try render(level, dark: dark, scale: scale, indicator: indicator)
+            }
+            let empty = try bitmap(0), one = try bitmap(1)
+            let almostFull = try bitmap(99), full = try bitmap(100)
+            let border = indicator == .blueOutline ? scale : 0
+            let left = 2 * scale + border, right = 32 * scale - 1 - border, y = 11 * scale
+            let red = try #require(one.colorAt(x: left, y: y))
+            #expect(red.redComponent > red.greenComponent + 0.2)
+            #expect(one.colorAt(x: left + 1, y: y) == empty.colorAt(x: left + 1, y: y))
+            #expect(almostFull.colorAt(x: right, y: y) == empty.colorAt(x: right, y: y))
+            #expect(almostFull.colorAt(x: right, y: y) != full.colorAt(x: right, y: y))
+            #expect(almostFull.colorAt(x: right - 1, y: y) == full.colorAt(x: right - 1, y: y))
+        }
+    }
+
+    @Test("Rakam ve şimşek doluluk sınırında renk değiştirmez", arguments: [1, 2], [false, true])
+    @MainActor
+    func singleColor(scale: Int, dark: Bool) throws {
+        func check(_ level: Int, charging: Bool = false, lowPower: Bool = false,
+                   indicator: PluggedInIndicator = .neutral) throws {
+            let bitmap = try render(level, dark: dark, scale: scale, charging: charging,
+                                    lowPower: lowPower, indicator: indicator)
+            let split = 2 * scale + Int((Double(30 * scale * level) / 100).rounded())
+            // Rakamların üstünde artık boş satır yok. Zemini iki uçtan örnekle.
+            let left = bitmap.colorAt(x: 4 * scale - 1, y: 11 * scale)!
+            let right = bitmap.colorAt(x: 30 * scale, y: 11 * scale)!
+            var filledInk = false, emptyInk = false
+            for x in (5 * scale)..<(29 * scale) {
+                let base = x < split ? left : right
+                for y in (6 * scale)..<(16 * scale) {
+                    let pixel = bitmap.colorAt(x: x, y: y)!
+                    if pixel.alphaComponent < base.alphaComponent || whiteInk(pixel) + 0.01 < whiteInk(base) {
+                        Issue.record("Ters renk veya saydamlık %\(level) · \(indicator) · (\(x), \(y))")
+                        return
+                    }
+                    if whiteInk(pixel) == 1 {
+                        if x < split { filledInk = true } else { emptyInk = true }
+                    }
+                }
+            }
+            #expect(filledInk || emptyInk, "%\(level) · \(indicator)")
+            if (45...65).contains(level) || (indicator == .insideBolt && level == 75) {
+                #expect(filledInk && emptyInk, "Sınırın iki yanında da yazı bekleniyor · %\(level) · \(indicator)")
             }
         }
-        #expect(filledInk > 0)
-        #expect(emptyInk > 0)
+        for level in 0...100 {
+            try check(level)
+            try check(level, indicator: .insideBolt)
+        }
+        try check(53, charging: true)
+        try check(58, lowPower: true)
+        try check(75, lowPower: true, indicator: .insideBolt)
     }
 
     @Test("Durum renkleri açık ve koyu temada korunur", arguments: [false, true])
     @MainActor
     func fillColors(dark: Bool) throws {
-        let critical = try render(20, dark: dark, scale: 2).colorAt(x: 8, y: 22)!
-        let charging = try render(85, dark: dark, scale: 2, charging: true).colorAt(x: 8, y: 22)!
-        let amber = try render(50, dark: dark, scale: 2, lowPower: true).colorAt(x: 8, y: 22)!
+        let gray: CGFloat = dark ? 1 : 0.40
+        func colors(_ level: Int, charging: Bool = false, lowPower: Bool = false) throws -> NSColor {
+            let rep = try render(level, dark: dark, scale: 2, charging: charging, lowPower: lowPower)
+            let empty = try #require(rep.colorAt(x: 61, y: 22))
+            #expect(abs(empty.alphaComponent - (dark ? 0.22 : 1)) < 0.01 && abs(empty.redComponent - gray) < 0.01)
+            #expect(empty.redComponent == empty.greenComponent && empty.greenComponent == empty.blueComponent)
+            return try #require(rep.colorAt(x: 8, y: 22))
+        }
+        let normal = try colors(50)
+        let critical = try colors(19)
+        let charging = try colors(53, charging: true)
+        let amber = try colors(58, lowPower: true)
+        #expect(abs(normal.redComponent - (dark ? 1 : 0.08)) < 0.01)
+        #expect(abs(normal.alphaComponent - (dark ? 0.48 : 1)) < 0.01)
         #expect(critical.redComponent > critical.greenComponent + 0.3)
-        #expect(charging.greenComponent > charging.redComponent + 0.3)
+        #expect(charging.greenComponent > charging.redComponent + 0.3 && charging.greenComponent > charging.blueComponent)
+        if dark {
+            #expect(abs(charging.redComponent * 255 - 30) <= 1)
+            #expect(abs(charging.greenComponent * 255 - 142) <= 1)
+            #expect(abs(charging.blueComponent * 255 - 62) <= 1)
+        }
         #expect(amber.redComponent > amber.greenComponent && amber.greenComponent > amber.blueComponent + 0.3)
+
+        // 2× ölçekte yarım puntoluk konturun hemen ardından dolgu ve gri başlamalı.
+        let half = try render(50, dark: dark, scale: 2)
+        for y in [9, 34] {
+            #expect(half.colorAt(x: 24, y: y) == normal)
+            #expect(abs(whiteInk(half.colorAt(x: 44, y: y)!) - (dark ? 0.22 : gray)) < 0.01)
+        }
     }
 
     @Test("Bekleme menüsü sırası ve önceki tercihler korunur")
@@ -305,7 +459,7 @@ struct MenuBarTests {
         defer { defaults.removePersistentDomain(forName: domain) }
         let settings = AppSettings(defaults: defaults)
         #expect(settings.pluggedInIndicator == .insideBolt)
-        settings.setMenuBarStyle(.batteryPercentage)
+        settings.setMenuBarStyle(.batteryLight)
         settings.setDisplayMode(.percentOnly)
         var changes = 0
         settings.onChange = { changes += 1 }
@@ -349,9 +503,16 @@ struct MenuBarTests {
     @Test("Mavi kutup, çerçeve ve yeşil alt çizgi yalnızca seçilen alana çizilir", arguments: [1, 2], [false, true])
     @MainActor
     func indicatorPixels(scale: Int, dark: Bool) throws {
+        for style in BatteryIcon.Style.allCases {
+            try checkIndicatorPixels(scale: scale, dark: dark, style: style)
+        }
+    }
+
+    @MainActor
+    private func checkIndicatorPixels(scale: Int, dark: Bool, style: BatteryIcon.Style) throws {
         let cache = MenuBarContent.IconCache()
         func bitmap(_ indicator: PluggedInIndicator) throws -> NSBitmapImageRep {
-            let icon = BatteryIcon(percentage: 85, charging: false, lowPower: false, indicator: indicator)
+            let icon = BatteryIcon(percentage: 85, charging: false, lowPower: false, indicator: indicator, style: style)
             let image = try #require(cache.image(for: icon, dark: dark, scale: CGFloat(scale)))
             return try #require(image.representations.first as? NSBitmapImageRep)
         }
@@ -360,7 +521,9 @@ struct MenuBarTests {
         let frame = try bitmap(.blueOutline)
         let line = try bitmap(.underline)
         let watt = try bitmap(.coloredWatt)
-        for (rep, x, y) in [(tip, 34, 11), (frame, 1, 11), (frame, 34, 11)] {
+        let pole = try #require(neutral.colorAt(x: 33 * scale, y: 11 * scale))
+        #expect(abs(pole.alphaComponent - (dark && style == .darkBackground ? 0.70 : 1)) < 0.01 && pole.redComponent == (dark ? 1 : 0))
+        for (rep, x, y) in [(tip, 33, 11), (frame, 2, 11), (frame, 33, 11)] {
             let color = try #require(rep.colorAt(x: x * scale, y: y * scale))
             #expect(color.blueComponent > 0.9 && color.redComponent < 0.15 && color.greenComponent > 0.35)
         }
@@ -373,9 +536,9 @@ struct MenuBarTests {
                 return memcmp(original + offset, row + offset, region.count * scale * 4) == 0
             }
             #expect(matches(watt, 0..<37))
-            #expect(matches(tip, 0..<34))
+            #expect(matches(tip, 0..<33))
             if (5 * scale..<(17 * scale)).contains(y) {
-                #expect(matches(frame, 5..<29))
+                #expect(matches(frame, 9..<25))
             }
             if y < 18 * scale {
                 #expect(matches(line, 0..<37))
@@ -393,37 +556,52 @@ struct MenuBarTests {
         #expect(bounds.maxY == CGFloat(21 * scale))
     }
 
-    @Test("Şimşek ve rakamlar ortalı, ayrık ve iki maskede de okunaklıdır", arguments: [1, 2], [false, true])
+    @Test("Şimşek rakamlardan küçük, ortalı ve ayrı durur", arguments: [1, 2, 8], [false, true])
     @MainActor
     func insideBolt(scale: Int, dark: Bool) throws {
-        for level in [50, 75, 85, 100] {
-            let icon = BatteryIcon(percentage: level, charging: false, lowPower: false, indicator: .insideBolt)
-            let image = try #require(MenuBarContent.battery(icon).makeImage(dark: dark, scale: CGFloat(scale)))
-            let rep = try #require(image.representations.first as? NSBitmapImageRep)
+        for level in [0, 1, 9, 19, 20, 50, 71, 75, 85, 100] {
+            let rep = try render(level, dark: dark, scale: scale, indicator: .insideBolt)
             #expect(rep.pixelsWide == 37 * scale && rep.pixelsHigh == 22 * scale)
             let split = 2 * scale + Int((Double(30 * scale * level) / 100).rounded())
-            var groups: [Range<Int>] = []
+            let left = whiteInk(rep.colorAt(x: 4 * scale - 1, y: 11 * scale)!)
+            let right = whiteInk(rep.colorAt(x: 30 * scale, y: 11 * scale)!)
+            var groups: [CGRect] = []
             for x in (3 * scale)..<(31 * scale) {
-                let visible = (6 * scale..<(16 * scale)).contains { y in
+                let base = x < split ? left : right
+                var column = CGRect.null
+                for y in (5 * scale)..<(17 * scale) {
+                    // Gövdenin yuvarlatılmış beyaz köşelerini rakam olarak sayma.
+                    if (x < 4 * scale || x >= 30 * scale) && (y < 8 * scale || y >= 14 * scale) { continue }
                     let color = rep.colorAt(x: x, y: y)!
-                    if x >= split { return color.alphaComponent > 0.5 }
-                    return (dark ? 1 - color.redComponent : color.redComponent) > 0.5
+                    // İnce uçlarda kenar yumuşatmasını zemine göre ölç.
+                    let coverage = (whiteInk(color) - base) / (1 - base)
+                    if coverage > 0.25 {
+                        column = column.union(CGRect(x: x, y: y, width: 1, height: 1))
+                    }
                 }
-                guard visible else { continue }
-                if let last = groups.last, last.upperBound == x {
-                    groups[groups.count - 1] = last.lowerBound..<(x + 1)
+                guard !column.isNull else { continue }
+                if let last = groups.last, last.maxX == column.minX {
+                    groups[groups.count - 1] = last.union(column)
                 } else {
-                    groups.append(x..<(x + 1))
+                    groups.append(column)
                 }
             }
-            let first = try #require(groups.first)
-            let bolt = try #require(groups.last)
-            #expect(groups.count == String(level).count + 1, "%\(level) · \(groups)")
-            #expect(abs(first.lowerBound + bolt.upperBound - 34 * scale) <= 2, "%\(level) · \(groups)")
-            #expect(first.lowerBound >= 3 * scale && bolt.upperBound <= 31 * scale)
-            #expect(bolt.count >= 4 * scale)
-            if level == 50 { #expect(groups.dropLast().contains { $0.contains(split) && $0.lowerBound < split }) }
-            if level == 75 { #expect(bolt.contains(split) && bolt.lowerBound < split) }
+            try #require(groups.count == String(level).count + 1, "%\(level) · \(groups)")
+            let bolt = groups.removeLast()
+            let digits = groups.reduce(CGRect.null) { $0.union($1) }
+            let s = CGFloat(scale)
+            // Konturlu rakamın dış kenarı ile sivri uç arasında en çok ¼ pt veya bir piksel fark.
+            #expect(abs(digits.union(bolt).midX - 17 * s) <= max(1, s / 4), "%\(level)")
+            #expect(abs(bolt.midY - digits.midY) <= 1, "%\(level)")
+            #expect(digits.minX >= 4 * s && bolt.maxX <= 30 * s)
+            #expect(bolt.width >= 3 * s && bolt.width <= 5 * s + 1)
+            // 8× ölçekte sivri uçların ve aralığın yuvarlama payı küçülür.
+            if scale == 8 {
+                #expect(abs(bolt.height / digits.height - (dark ? 0.80 : 0.75)) < 0.04, "%\(level)")
+                #expect((1...1.75).contains((bolt.minX - digits.maxX) / s), "%\(level)")
+            }
+            if level == 50 { #expect(groups.contains { $0.minX < CGFloat(split) && $0.maxX > CGFloat(split) }) }
+            if level == 75 { #expect(bolt.minX < CGFloat(split) && bolt.maxX > CGFloat(split)) }
         }
     }
 
@@ -431,11 +609,18 @@ struct MenuBarTests {
           arguments: [1, 2], [false, true])
     @MainActor
     func stableWidth(scale: Int, dark: Bool) throws {
+        for style in [MenuBarStyle.batteryLight, .batteryDark] {
+            try checkStableWidth(scale: scale, dark: dark, style: style)
+        }
+    }
+
+    @MainActor
+    private func checkStableWidth(scale: Int, dark: Bool, style: MenuBarStyle) throws {
         let domain = "pilgec.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         let settings = AppSettings(defaults: defaults)
-        settings.setMenuBarStyle(.batteryPercentage)
+        settings.setMenuBarStyle(style)
         var tracker = PowerFlowTracker()
         func sample(_ time: Double, _ plugged: Bool, _ watts: Double, _ flow: Double) -> BatterySnapshot {
             tracker.update(BatterySnapshot(timestamp: time, percentage: 85, externalConnected: plugged,
@@ -593,7 +778,7 @@ struct MenuBarTests {
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         let settings = AppSettings(defaults: defaults)
-        settings.setMenuBarStyle(.batteryPercentage)
+        settings.setMenuBarStyle(.batteryLight)
         settings.setDisplayMode(mode)
         settings.setPluggedInIndicator(.coloredWatt)
         var tracker = PowerFlowTracker()

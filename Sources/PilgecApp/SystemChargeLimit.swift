@@ -1,14 +1,22 @@
 import Foundation
 import ChargeReader
 
-enum SystemChargeLimit {
+struct SystemChargeLimit {
     private static let key = "pilgec.lastVerifiedSystemChargeLimit"
-    private static let valid = [80, 85, 90, 95, 100]
+    private static let restoreKey = "pilgec.temporaryCharge.originalLimit"
+    static let valid = [80, 85, 90, 95, 100]
 
     struct Reading: Equatable {
-        enum Mode { case cached, settings, limited, temporary }
+        enum Mode { case cached, settings, limited, unlimited, temporary }
         var limit: Int?
         var mode: Mode = .cached
+        var restoreLimit: Int?
+
+        func matches(_ target: Int) -> Bool {
+            limit == target && mode == (target == 100 ? .unlimited : .limited)
+        }
+
+        var verified: Bool { mode == .limited || mode == .unlimited || mode == .temporary }
 
         init(limit: Int? = nil, mode: Mode = .cached) {
             self.limit = limit
@@ -20,39 +28,136 @@ enum SystemChargeLimit {
             self.limit = manual
             switch (rawMode, manual) {
             case (3, 100): mode = .temporary
+            case (0...2, 100): mode = .unlimited
             case (1, 80), (1, 85), (1, 90), (1, 95): mode = .limited
             default: mode = .settings
             }
         }
     }
 
-    static func read(onAC: Bool) -> Reading {
-        let manual = Int(PilgecManualLimit())
-        let defaults = UserDefaults.standard
-        let cached = defaults.integer(forKey: key)
+    struct Client {
+        var read: () -> Reading?
+        var start: (Int) -> String?
+        var set: (_ limit: Int, _ current: Int, _ temporary: Bool) -> String?
+        var wait: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+
+        static let system = Client(
+            read: {
+                let limit = Int(PilgecManualLimit())
+                guard valid.contains(limit) else { return nil }
+                return Reading(manual: limit, rawMode: Int(PilgecManualMode()))
+            },
+            start: { PilgecStartTemporaryCharge(Int32($0)) },
+            set: { PilgecSetManualLimit(Int32($0), Int32($1), $2) }
+        )
+    }
+
+    struct Result {
         let reading: Reading
-        if valid.contains(manual) {
-            reading = Reading(manual: manual, rawMode: Int(PilgecManualMode()))
-        } else if let value = current(), value != 100 || onAC {
+        let error: String?
+    }
+
+    private let defaults: UserDefaults
+    private let client: Client
+
+    init(defaults: UserDefaults = .standard, client: Client = .system) {
+        self.defaults = defaults
+        self.client = client
+    }
+
+    var savedLimit: Int? {
+        let limit = defaults.integer(forKey: Self.restoreKey)
+        return Self.valid.contains(limit) && limit < 100 ? limit : nil
+    }
+
+    // Yalnızca seri şarj kuyruğunda. Önbellek ve powerd yedeği yazmayı yetkilendirmez.
+    private func sample(onAC: Bool) -> Reading {
+        let cached = defaults.integer(forKey: Self.key)
+        let reading: Reading
+        if let manual = client.read() {
+            reading = manual
+        } else if let value = Self.current(), value != 100 || onAC {
             reading = Reading(limit: value, mode: .settings)
         } else {
-            return Reading(limit: valid.contains(cached) ? cached : nil)
+            return Reading(limit: Self.valid.contains(cached) ? cached : nil)
         }
         if reading.mode != .temporary, let value = reading.limit, value != cached {
-            defaults.set(value, forKey: key)
+            defaults.set(value, forKey: Self.key)
         }
         return reading
     }
 
-    // Yalnızca seri limit kuyruğunda. Tek istekten sonra sistem durumunu tekrar oku.
-    static func change(_ operation: FullChargeSession.Operation, onAC: Bool) -> (accepted: Bool, reading: Reading) {
-        let accepted = PilgecRequestTemporaryCharge(Int32(operation.expectedLimit), operation == .restore)
-        var reading = read(onAC: onAC)
-        if accepted && !operation.confirmed(by: reading) {
-            Thread.sleep(forTimeInterval: 0.6)
-            reading = read(onAC: onAC)
+    private func reconcile(_ reading: Reading, finishing: Bool = false) -> Reading {
+        guard let savedLimit else { return reading }
+        var value = reading
+        // Fiş çekilirken macOS önce kendi %80 varsayılanına dönmüş olabilir.
+        if reading.mode == .temporary || (finishing && reading.matches(80) && savedLimit != 80) {
+            value.restoreLimit = savedLimit
+        } else if reading.verified {
+            defaults.removeObject(forKey: Self.restoreKey)
         }
-        return (accepted, reading)
+        return value
+    }
+
+    func read(onAC: Bool, finishing: Bool = false) -> Reading {
+        reconcile(sample(onAC: onAC), finishing: finishing)
+    }
+
+    func change(_ operation: FullChargeSession.Operation, onAC: Bool, automatic: Bool = false) -> Result {
+        let before = sample(onAC: onAC)
+        let original = savedLimit
+        let error: String?
+        guard before.verified, let current = before.limit else {
+            return Result(reading: before, error: "PowerUI etkin şarj sınırını doğrulayamadı.")
+        }
+        switch operation {
+        case .start(let expected):
+            guard onAC, expected < 100, before.matches(expected) else {
+                return Result(reading: reconcile(before), error: "Şarj sınırı veya güç kaynağı değişti.")
+            }
+            defaults.set(current, forKey: Self.restoreKey)
+            error = client.start(current)
+            if error != nil { defaults.removeObject(forKey: Self.restoreKey) }
+        case .restore:
+            guard let target = original else {
+                return Result(reading: before, error: "Tam şarj öncesindeki sınır bulunamadı.")
+            }
+            if before.matches(target) { return Result(reading: reconcile(before), error: nil) }
+            guard before.mode == .temporary || (automatic && before.matches(80)) else {
+                return Result(reading: reconcile(before), error: "Şarj sınırı başka bir işlemle değiştirildi.")
+            }
+            error = client.set(target, current, before.mode == .temporary)
+        case .select(let target):
+            guard Self.valid.contains(target) else {
+                return Result(reading: before, error: "Geçersiz şarj sınırı.")
+            }
+            if before.matches(target) { return Result(reading: reconcile(before), error: nil) }
+            error = client.set(target, current, before.mode == .temporary)
+        }
+
+        // Yazmayı tekrarlama. PowerUI yeni değeri yayımlayana kadar kısa süre bekle.
+        var after = sample(onAC: onAC)
+        if error == nil {
+            for delay in [0.15, 0.35, 0.65] {
+                if operation.confirmed(by: after, restoring: original) { break }
+                client.wait(delay)
+                after = sample(onAC: onAC)
+            }
+        }
+        let value = reconcile(after)
+        if let error { return Result(reading: value, error: error) }
+        guard operation.confirmed(by: after, restoring: original) else {
+            let message: String
+            switch operation {
+            case .start: message = "PowerUI geçici tam şarjı doğrulamadı."
+            case .restore:
+                let target = original.map { "%\($0)" } ?? "önceki"
+                message = "PowerUI \(target) sınırına dönüşü doğrulamadı."
+            case .select(let target): message = "PowerUI %\(target) seçimini doğrulamadı."
+            }
+            return Result(reading: value, error: message)
+        }
+        return Result(reading: value, error: nil)
     }
 
     private static func current() -> Int? {

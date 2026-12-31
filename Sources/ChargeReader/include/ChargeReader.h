@@ -1,6 +1,8 @@
+#import <Foundation/Foundation.h>
 #include <notify.h>
 #include <stdbool.h>
 
 int PilgecManualLimit(void);
 int PilgecManualMode(void);
-bool PilgecRequestTemporaryCharge(int expectedLimit, bool restore);
+NSString * _Nullable PilgecStartTemporaryCharge(int expectedLimit);
+NSString * _Nullable PilgecSetManualLimit(int limit, int expectedLimit, bool expectedTemporary);

@@ -243,7 +243,7 @@ public final class StatusPanelController {
 
     private let monitor: PowerMonitor
     private let topAppsMonitor = TopAppsMonitor()
-    private var latestTopApps: [TopConsumerApp] = []
+    private var estimates = AppPowerEstimates()
     private var hasCompletedTopAppsSample = false
 
     private var panel: EphemeralHUDPanel?
@@ -272,7 +272,9 @@ public final class StatusPanelController {
     private var readingLimit = false
     private var pendingLimit = false
     private var fullCharge = FullChargeSession()
-    private var systemLimit: Int? { fullCharge.reading.limit }
+    private let chargeLimits = SystemChargeLimit()
+    private var limitError: String?
+    private var systemLimit: Int? { fullCharge.displayedLimit }
 
     public init(monitor: PowerMonitor) {
         self.monitor = monitor
@@ -281,9 +283,9 @@ public final class StatusPanelController {
             self?.onPowerStateChanged?()
         }
         _ = limitEvents
-        self.topAppsMonitor.onUpdate = { [weak self] apps in
+        self.topAppsMonitor.onUpdate = { [weak self] sample in
             guard let self = self else { return }
-            self.latestTopApps = apps
+            self.estimates.update(sample, systemWatts: self.monitor.latestSnapshot.systemLoadWatts)
             self.hasCompletedTopAppsSample = true
             guard self.isVisible, let view = self.dashboardView else { return }
             view.hasCompletedTopAppsSample = true
@@ -300,14 +302,16 @@ public final class StatusPanelController {
         guard !readingLimit, fullCharge.pending == nil else { pendingLimit = true; return }
         readingLimit = true
         let onAC = monitor.latestSnapshot.externalConnected
-        limitQueue.async { [weak self] in
-            let value = SystemChargeLimit.read(onAC: onAC)
+        let finishing = fullCharge.shouldFinish(for: monitor.latestSnapshot)
+        limitQueue.async { [weak self, chargeLimits] in
+            let value = chargeLimits.read(onAC: onAC, finishing: finishing)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.readingLimit = false
-                if self.fullCharge.reading != value {
+                if self.fullCharge.pending == nil, self.fullCharge.reading != value {
+                    if value.verified { self.limitError = nil }
                     self.fullCharge.observe(value)
-                    self.refreshIfVisible()
+                    self.powerSampleChanged()
                 }
                 if self.pendingLimit {
                     self.pendingLimit = false
@@ -330,23 +334,55 @@ public final class StatusPanelController {
         }
     }
 
+    private func showLimitMenu(at rect: NSRect, in view: NSView) {
+        guard fullCharge.pending == nil else { return }
+        let menu = ChargeLimitMenu(reading: fullCharge.reading, error: limitError) { [weak self] target in
+            guard let self, let operation = self.fullCharge.select(target) else { return }
+            self.performChargeChange(operation, automatic: false)
+        } openSettings: { [weak self] in
+            self?.close()
+            openBatterySettings()
+        }
+        isShowingSubmenu = true
+        menu.popUp(positioning: nil, at: NSPoint(x: rect.maxX - menu.size.width, y: rect.maxY), in: view)
+        isShowingSubmenu = false
+    }
+
     private func performChargeChange(_ operation: FullChargeSession.Operation, automatic: Bool) {
         let onAC = monitor.latestSnapshot.externalConnected
-        dashboardView?.fullChargeButton.update(.pending, snapshot: monitor.latestSnapshot)
-        limitQueue.async { [weak self] in
-            let result = SystemChargeLimit.change(operation, onAC: onAC)
+        limitError = nil
+        refreshIfVisible()
+        limitQueue.async { [weak self, chargeLimits] in
+            let result = chargeLimits.change(operation, onAC: onAC, automatic: automatic)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                let confirmed = self.fullCharge.complete(accepted: result.accepted, with: result.reading)
-                self.powerSampleChanged()
-                if !confirmed, !automatic, self.isVisible, self.monitor.latestSnapshot.externalConnected {
-                    self.close()
-                    openBatterySettings()
+                let confirmed = self.fullCharge.complete(accepted: result.error == nil, with: result.reading)
+                if !confirmed {
+                    self.limitError = result.error ?? "Kaydedilen şarj sınırı doğrulanamadı."
+                    NSLog("Pilgeç PowerUI — %@", self.limitError ?? "")
                 }
+                self.powerSampleChanged()
                 self.pendingLimit = false
                 self.refreshLimit()
+                if !automatic, self.isVisible, let error = self.limitError {
+                    self.showChargeLimitError(error)
+                }
             }
         }
+    }
+
+    private func showChargeLimitError(_ error: String) {
+        let alert = NSAlert()
+        alert.messageText = "Şarj sınırı güncellenemedi"
+        alert.informativeText = error + "\n\nŞarj sınırını Pil ayarlarından kontrol edebilirsiniz."
+        alert.addButton(withTitle: "Kapat")
+        alert.addButton(withTitle: "Pil Ayarlarını Aç…")
+        isShowingSubmenu = true
+        if alert.runModal() == .alertSecondButtonReturn {
+            close()
+            openBatterySettings()
+        }
+        isShowingSubmenu = false
     }
 
     public func toggleFromStatusBar(anchorButton: NSStatusBarButton?) {
@@ -368,7 +404,7 @@ public final class StatusPanelController {
         lowPowerMode.refresh()
         refreshLimit()
         if let existing = panel, dashboardView != nil {
-            latestTopApps = []
+            estimates = AppPowerEstimates()
             hasCompletedTopAppsSample = false
             dashboardView?.chargeLimit = systemLimit
             updatePanelHeightIfNeeded(targetPanel: existing)
@@ -382,7 +418,7 @@ public final class StatusPanelController {
             return
         }
 
-        latestTopApps = []
+        estimates = AppPowerEstimates()
         hasCompletedTopAppsSample = false
         let fullChargeRow = fullCharge.row(for: monitor.latestSnapshot)
         let initialHeight = Graphite.totalHeight(width: Self.panelWidth, topAppCount: 0,
@@ -432,11 +468,12 @@ public final class StatusPanelController {
         canvas.fullChargeButton.onPress = { [weak self] in self?.fullChargeClicked() }
         canvas.addSubview(canvas.fullChargeButton)
         canvas.chargeLimit = systemLimit
+        canvas.limitError = limitError
+        canvas.onLimitClicked = { [weak self] rect, view in self?.showLimitMenu(at: rect, in: view) }
         canvas.snapshot = monitor.latestSnapshot
         canvas.historyValues = monitor.history.chronologicalValues
         canvas.sleepRecord = monitor.sleepTracker.lastRecord
         canvas.hasCompletedTopAppsSample = hasCompletedTopAppsSample
-        canvas.topApps = latestTopApps
         canvas.onSettingsClicked = { [weak self] anchorRect, hostView in
             guard let self = self else { return }
             self.isShowingSubmenu = true
@@ -470,7 +507,7 @@ public final class StatusPanelController {
 
     public func close(isAutoDismiss: Bool = false) {
         topAppsMonitor.stop()
-        latestTopApps = []
+        estimates = AppPowerEstimates()
         hasCompletedTopAppsSample = false
         removeEventMonitors()
         guard let activePanel = panel else { return }
@@ -509,6 +546,8 @@ public final class StatusPanelController {
     public func refreshIfVisible() {
         guard isVisible, let view = dashboardView else { return }
         view.chargeLimit = systemLimit
+        view.limitError = limitError
+        view.limitPending = fullCharge.pending != nil
         view.snapshot = monitor.latestSnapshot
         view.historyValues = monitor.history.chronologicalValues
         view.sleepRecord = monitor.sleepTracker.lastRecord
@@ -523,7 +562,9 @@ public final class StatusPanelController {
         let show = row != .hidden
         let screen = anchorStatusButton?.window?.screen ?? NSScreen.main
         let maxHeight = (screen?.visibleFrame.height ?? .greatestFiniteMagnitude) - 16
-        var count = min(latestTopApps.count, 5)
+        let latestTopApps = estimates.visibleApps(systemWatts: monitor.latestSnapshot.systemLoadWatts,
+                                                  metric: AppSettings.shared.topAppsMetric)
+        var count = latestTopApps.count
         while count > 1 && Graphite.totalHeight(topAppCount: count, showFullCharge: show) > maxHeight {
             count -= 1
         }
@@ -631,8 +672,11 @@ private final class DashboardCanvasView: NSView {
     let lowPowerButton = LowPowerButton(frame: .zero)
     let fullChargeButton = FullChargeButton(frame: .zero)
     var chargeLimit: Int?
+    var limitPending = false
+    var limitError: String?
+    var onLimitClicked: ((NSRect, NSView) -> Void)?
     var hasCompletedTopAppsSample = false
-    var topApps: [TopConsumerApp] = [] {
+    var topApps: [AppPowerEstimates.Row] = [] {
         didSet {
             syncTopAppToolTips()
         }
@@ -702,7 +746,7 @@ private final class DashboardCanvasView: NSView {
         guard let idx = toolTipRowByTag[tag], idx >= 0, idx < topApps.count else {
             return ""
         }
-        return topApps[idx].toolTip
+        return topApps[idx].app.toolTip
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -729,7 +773,7 @@ private final class DashboardCanvasView: NSView {
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if limitRow.contains(pt) {
-            openBatterySettings()
+            onLimitClicked?(limitRow, self)
         } else if settingsButtonRect.contains(pt) {
             onSettingsClicked?(settingsButtonRect, self)
         } else if quitButtonRect.contains(pt) {
@@ -928,10 +972,12 @@ private final class DashboardCanvasView: NSView {
         rowY += rowStep
 
         limitRow = NSRect(x: infoCard.minX + 8, y: rowY - 5, width: infoCard.width - 16, height: rowStep)
-        let limitText = chargeLimit.map { $0 == 100 ? "Kapalı (%100)" : "%\($0)" } ?? "Okunamadı"
+        let limitText = chargeLimit.map { "%\($0)" } ?? "Okunamadı"
+        let prefix = limitError == nil ? "" : "⚠︎ "
+        let suffix = limitPending ? " …" : "  ▾"
         drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset,
-                    label: "Şarj Sınırı ↗", value: limitText,
-                    valueColor: hoveredButton == .limit ? accentColor : Palette.primary)
+                    label: "Şarj Sınırı", value: prefix + limitText + suffix,
+                    valueColor: limitError != nil ? .systemOrange : (hoveredButton == .limit ? accentColor : Palette.primary))
         rowY += rowStep
 
         let sleepText: String
@@ -952,7 +998,7 @@ private final class DashboardCanvasView: NSView {
         }
         drawInfoRow(y: rowY, leftX: infoCard.minX + inset, rightX: infoCard.maxX - inset, label: "Son Uyku Kaçağı", value: sleepText, valueColor: sleepColor)
 
-        // 4) EN ÇOK TÜKETENLER / ENERJİ ETKİSİ KARTI (dinamik yükseklik)
+        // 4) EN ÇOK TÜKETENLER KARTI (dinamik yükseklik)
         drawTopAppsCard(in: appsCard, ctx: ctx)
 
         // 5) ALT ÇUBUK: Sağda Eylem Düğmeleri, Solda Pembe Mesaj
@@ -1148,7 +1194,8 @@ private final class DashboardCanvasView: NSView {
             .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
             .foregroundColor: Palette.tertiary
         ]
-        let colLabel = "ENERJİ ETKİSİ"
+        let metric = AppSettings.shared.topAppsMetric
+        let colLabel = metric == .estimatedWatts ? "TAHMİNİ GÜÇ" : "ENERJİ ETKİSİ"
         let colSize = colLabel.size(withAttributes: subHeaderAttrs)
         colLabel.draw(at: NSPoint(x: rightX - colSize.width, y: card.minY + 8), withAttributes: subHeaderAttrs)
 
@@ -1179,7 +1226,7 @@ private final class DashboardCanvasView: NSView {
         var itemY = card.minY + 31
 
         for item in topApps.prefix(5) {
-            let icon = cachedAppIcon(for: item.iconPath)
+            let icon = cachedAppIcon(for: item.app.iconPath)
             let iconRect = NSRect(x: leftX, y: itemY, width: 16, height: 16)
             icon.draw(
                 in: iconRect,
@@ -1190,11 +1237,12 @@ private final class DashboardCanvasView: NSView {
                 hints: [.interpolation: NSImageInterpolation.high]
             )
 
-            let scoreStr = String(format: "%.1f", item.energyImpact)
+            let scoreStr = item.text(for: metric)
+            let value = item.value(for: metric)
             let scoreColor: NSColor
-            if item.energyImpact >= 35.0 {
+            if value >= (metric == .estimatedWatts ? 3.0 : 35.0) {
                 scoreColor = .systemOrange
-            } else if item.energyImpact >= 8.0 {
+            } else if value >= (metric == .estimatedWatts ? 1.0 : 8.0) {
                 scoreColor = Palette.primary
             } else {
                 scoreColor = Palette.secondary
@@ -1216,7 +1264,7 @@ private final class DashboardCanvasView: NSView {
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
                 .foregroundColor: Palette.primary
             ]
-            var displayName = item.name
+            var displayName = item.app.name
             if displayName.size(withAttributes: nameAttrs).width > maxNameWidth {
                 while displayName.count > 4 && (displayName + "…").size(withAttributes: nameAttrs).width > maxNameWidth {
                     displayName.removeLast()
