@@ -168,7 +168,7 @@ struct BatteryIcon: Equatable {
             context.fillPath()
         }
 
-        let hasBolt = indicator == .insideBolt
+        let hasBolt = fill == .charging || indicator == .insideBolt
         let compact = hasBolt && percentage == 100
         let font: NSFont
         let spacing: CGFloat
@@ -197,11 +197,15 @@ struct BatteryIcon: Equatable {
         context.textPosition = origin
         CTLineDraw(line, context)
         if hasBolt {
+            var bolt = CGRect(x: origin.x + ink.maxX + boltGap, y: origin.y + ink.midY - boltHeight / 2,
+                              width: boltWidth, height: boltHeight)
+            // 1× ekranda şimşeğin ince orta bandı bir pikseli tam kaplasın.
+            if scale == 1 {
+                bolt = bolt.offsetBy(dx: floor(bolt.midX) + 0.5 - bolt.midX,
+                                     dy: floor(bolt.midY) + 0.5 - bolt.midY)
+            }
             context.setFillColor(inkColor.cgColor)
-            context.addPath(Self.bolt(in: CGRect(
-                x: origin.x + ink.maxX + boltGap, y: origin.y + ink.midY - boltHeight / 2,
-                width: boltWidth, height: boltHeight
-            )))
+            context.addPath(Self.bolt(in: bolt))
             context.fillPath()
         }
     }

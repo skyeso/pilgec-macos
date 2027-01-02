@@ -166,10 +166,8 @@ struct MenuBarTests {
     func lightBoxPixels(scale: Int, dark: Bool) throws {
         func renderBox(_ level: Int, charging: Bool = false, lowPower: Bool = false,
                        indicator: PluggedInIndicator = .neutral) throws -> NSBitmapImageRep {
-            let icon = BatteryIcon(percentage: level, charging: charging, lowPower: lowPower,
-                                   indicator: indicator, style: .lightBox)
-            let image = try #require(MenuBarContent.battery(icon).makeImage(dark: dark, scale: CGFloat(scale)))
-            return try #require(image.representations.first as? NSBitmapImageRep)
+            try render(level, dark: dark, scale: scale, charging: charging, lowPower: lowPower,
+                       indicator: indicator, style: .lightBox)
         }
         let regular = try renderBox(69)
         let full = try #require(regular.colorAt(x: 5 * scale, y: 11 * scale))
@@ -187,9 +185,9 @@ struct MenuBarTests {
         #expect(red.redComponent > red.greenComponent + 0.5)
 
         for level in [38, 69, 76, 85, 100] {
-            let withBolt = level >= 85
-            let bitmap = try renderBox(level, charging: level == 38 || level == 76,
-                                       indicator: withBolt ? .insideBolt : .neutral)
+            let charging = level == 38 || level == 76
+            let waiting = level >= 85
+            let bitmap = try renderBox(level, charging: charging, indicator: waiting ? .insideBolt : .neutral)
             var ink = CGRect.null
             var hasBlack = false
             for x in 3 * scale..<31 * scale {
@@ -206,7 +204,7 @@ struct MenuBarTests {
             #expect(hasBlack && !ink.isNull)
             #expect(abs(ink.midY - CGFloat(11 * scale)) <= 1)
             #expect(ink.minX >= CGFloat(4 * scale) && ink.maxX <= CGFloat(30 * scale))
-            if withBolt { #expect(ink.maxX >= CGFloat(26 * scale)) }
+            if charging || waiting { #expect(ink.maxX >= CGFloat(26 * scale)) }
         }
     }
 
@@ -251,9 +249,10 @@ struct MenuBarTests {
 
     @MainActor
     private func render(_ level: Int, dark: Bool, scale: Int, charging: Bool = false,
-                        lowPower: Bool = false, indicator: PluggedInIndicator = .neutral) throws -> NSBitmapImageRep {
+                        lowPower: Bool = false, indicator: PluggedInIndicator = .neutral,
+                        style: BatteryIcon.Style = .darkBackground) throws -> NSBitmapImageRep {
         let content = MenuBarContent.battery(BatteryIcon(percentage: level, charging: charging, lowPower: lowPower,
-                                                        indicator: indicator, style: .darkBackground))
+                                                        indicator: indicator, style: style))
         let image = try #require(content.makeImage(dark: dark, scale: CGFloat(scale)))
         return try #require(image.representations.first as? NSBitmapImageRep)
     }
@@ -495,6 +494,7 @@ struct MenuBarTests {
         snapshot.timestamp += 2
         let charging = try icon()
         #expect(charging.indicator == .neutral && charging.fill == .charging)
+        #expect(charging.accessibilityLabel == "Pilgeç, pil %70, şarj oluyor")
         snapshot.externalConnected = false
         let unplugged = try icon()
         #expect(unplugged.indicator == .neutral && unplugged.fill == .normal)
@@ -556,26 +556,45 @@ struct MenuBarTests {
         #expect(bounds.maxY == CGFloat(21 * scale))
     }
 
-    @Test("Şimşek rakamlardan küçük, ortalı ve ayrı durur", arguments: [1, 2, 8], [false, true])
+    @Test("Şarjda ve beklemede şimşek rakamlarla aynı renkte, ortalı ve ayrı durur",
+          arguments: [1, 2, 8], [false, true])
     @MainActor
     func insideBolt(scale: Int, dark: Bool) throws {
-        for level in [0, 1, 9, 19, 20, 50, 71, 75, 85, 100] {
-            let rep = try render(level, dark: dark, scale: scale, indicator: .insideBolt)
+        for style in BatteryIcon.Style.allCases {
+            for charging in [false, true] {
+                try checkBolt(scale: scale, dark: dark, style: style, charging: charging)
+            }
+        }
+    }
+
+    @MainActor
+    private func checkBolt(scale: Int, dark: Bool, style: BatteryIcon.Style, charging: Bool) throws {
+        func ink(_ pixel: NSColor) -> CGFloat {
+            if style == .lightBox { return 1 - max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) }
+            return whiteInk(pixel)
+        }
+        let levels = scale == 8 ? [0, 1, 9, 19, 20, 38, 50, 71, 75, 76, 85, 100] : Array(0...100)
+        // 1× ekranda komşu rakamların yumuşatılmış kenarlarını birleştirme.
+        let minimumCoverage: CGFloat = scale == 1 ? 0.5 : 0.25
+        for level in levels {
+            let rep = try render(level, dark: dark, scale: scale, charging: charging,
+                                 indicator: charging ? .neutral : .insideBolt, style: style)
             #expect(rep.pixelsWide == 37 * scale && rep.pixelsHigh == 22 * scale)
             let split = 2 * scale + Int((Double(30 * scale * level) / 100).rounded())
-            let left = whiteInk(rep.colorAt(x: 4 * scale - 1, y: 11 * scale)!)
-            let right = whiteInk(rep.colorAt(x: 30 * scale, y: 11 * scale)!)
+            let left = ink(rep.colorAt(x: 3 * scale, y: 11 * scale)!)
+            let right = ink(rep.colorAt(x: 31 * scale - 1, y: 11 * scale)!)
             var groups: [CGRect] = []
             for x in (3 * scale)..<(31 * scale) {
                 let base = x < split ? left : right
                 var column = CGRect.null
                 for y in (5 * scale)..<(17 * scale) {
-                    // Gövdenin yuvarlatılmış beyaz köşelerini rakam olarak sayma.
+                    // Gövdenin yuvarlatılmış köşelerini rakam olarak sayma.
+                    if style == .lightBox && (y < 6 * scale || y >= 16 * scale) { continue }
                     if (x < 4 * scale || x >= 30 * scale) && (y < 8 * scale || y >= 14 * scale) { continue }
                     let color = rep.colorAt(x: x, y: y)!
                     // İnce uçlarda kenar yumuşatmasını zemine göre ölç.
-                    let coverage = (whiteInk(color) - base) / (1 - base)
-                    if coverage > 0.25 {
+                    let coverage = (ink(color) - base) / (1 - base)
+                    if coverage > minimumCoverage {
                         column = column.union(CGRect(x: x, y: y, width: 1, height: 1))
                     }
                 }
@@ -586,22 +605,32 @@ struct MenuBarTests {
                     groups.append(column)
                 }
             }
-            try #require(groups.count == String(level).count + 1, "%\(level) · \(groups)")
+            try #require(groups.count == String(level).count + 1, "%\(level) · \(style) · şarj \(charging) · \(groups)")
             let bolt = groups.removeLast()
             let digits = groups.reduce(CGRect.null) { $0.union($1) }
             let s = CGFloat(scale)
             // Konturlu rakamın dış kenarı ile sivri uç arasında en çok ¼ pt veya bir piksel fark.
             #expect(abs(digits.union(bolt).midX - 17 * s) <= max(1, s / 4), "%\(level)")
             #expect(abs(bolt.midY - digits.midY) <= 1, "%\(level)")
-            #expect(digits.minX >= 4 * s && bolt.maxX <= 30 * s)
+            // Açık kutuda 0,5 pt konturun içinden itibaren en az 1 pt boşluk kalır.
+            let inset: CGFloat = style == .lightBox ? 1.5 : 2
+            #expect(digits.minX >= (2 + inset) * s && bolt.maxX <= (32 - inset) * s)
             #expect(bolt.width >= 3 * s && bolt.width <= 5 * s + 1)
+            for bounds in [digits, bolt] {
+                let pureInk = (Int(bounds.minX)..<Int(bounds.maxX)).contains { x in
+                    (Int(bounds.minY)..<Int(bounds.maxY)).contains { y in
+                        ink(rep.colorAt(x: x, y: y)!) == 1
+                    }
+                }
+                #expect(pureInk, "%\(level) · \(style) · \(bounds)")
+            }
             // 8× ölçekte sivri uçların ve aralığın yuvarlama payı küçülür.
             if scale == 8 {
-                #expect(abs(bolt.height / digits.height - (dark ? 0.80 : 0.75)) < 0.04, "%\(level)")
+                #expect(abs(bolt.height / digits.height - (style == .lightBox || dark ? 0.80 : 0.75)) < 0.04, "%\(level)")
                 #expect((1...1.75).contains((bolt.minX - digits.maxX) / s), "%\(level)")
             }
             if level == 50 { #expect(groups.contains { $0.minX < CGFloat(split) && $0.maxX > CGFloat(split) }) }
-            if level == 75 { #expect(bolt.minX < CGFloat(split) && bolt.maxX > CGFloat(split)) }
+            if level == 75 && style == .darkBackground { #expect(bolt.minX < CGFloat(split) && bolt.maxX > CGFloat(split)) }
         }
     }
 
